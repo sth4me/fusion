@@ -102,12 +102,25 @@ func TestRenderSQL_TooFewArgs(t *testing.T) {
 	}
 }
 
-// TestRenderSQL_MixedDollarMultipleDigits 验证 $10 这种多位占位符。
+// TestRenderSQL_MixedDollarMultipleDigits 验证 $10 这种多位占位符按位置取第 10 个实参。
 func TestRenderSQL_MixedDollarMultipleDigits(t *testing.T) {
 	sql := "INSERT INTO t VALUES ($1, $2, $10)"
-	got := RenderSQL(sql, []any{int64(1), int64(2), int64(10)})
+	args := make([]any, 10)
+	for i := range args {
+		args[i] = int64(i + 1)
+	}
+	got := RenderSQL(sql, args)
 	want := "INSERT INTO t VALUES (1, 2, 10)"
 	if got != want {
 		t.Errorf("multi-digit placeholder:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+// TestRenderSQL_PositionalRepeated 同一个 $1 出现多次只对应一个实参；jsonb 的 ? 运算符原样保留。
+func TestRenderSQL_PositionalRepeated(t *testing.T) {
+	got := RenderSQL("SELECT $1 AS a, $1::int + 1 AS b, data ? 'k' FROM t", []any{int64(5)})
+	want := "SELECT 5 AS a, 5::int + 1 AS b, data ? 'k' FROM t"
+	if got != want {
+		t.Errorf("positional:\n got: %s\nwant: %s", got, want)
 	}
 }
