@@ -10,6 +10,7 @@ package col
 
 import (
 	"database/sql/driver"
+	"fmt"
 	"reflect"
 
 	"github.com/sth4me/fusion/expr"
@@ -37,7 +38,9 @@ func (c *Col[T]) SetMeta(m meta.FieldMeta) {
 }
 
 // TableName 返回字段所属表名（注册时填充，稳定不变）。
-func (c *Col[T]) TableName() string { return c.table }
+// 值接收者：这样 Table.Proto 上的字段（如 Users.Proto.Name）可以不加 & 直接
+// 赋给 expr.ColumnNamer / expr.ColumnRef 这类接口。
+func (c Col[T]) TableName() string { return c.table }
 
 // --- 读写访问（见 #3） ---
 
@@ -58,6 +61,12 @@ func (c *Col[T]) IsSet() bool { return c.set }
 // 注意：Scan 不置 set 标志（见文档"陷阱1"），加载后的对象默认全部未 dirty；
 // Reset 主要服务于"显式 Set 后又想撤销 dirty"的场景，配合 Update().AllFields() 使用。
 func (c *Col[T]) Reset() { c.set = false }
+
+// MarkSet 把字段显式标记为"已设置"（脏），不改变值。与 Reset 相对。
+// 用于值不是经 Set 写入、却需要参与 UPDATE 局部更新的场景，
+// 典型的是请求体/缓存经 json.Unmarshal 解码后的模型：解码只写值不置脏标志
+// （保持"加载/解码 ≠ 已修改"），需要保存哪些字段由调用方显式标记。
+func (c *Col[T]) MarkSet() { c.set = true }
 
 // IsZero 报告字段是否处于"零状态"——即从未被 Set 过。
 // 注意：Set(0) 之后 IsZero 返回 false（用户已明确赋值，即使值是零值）。
@@ -82,11 +91,24 @@ func (c *Col[T]) SQLValue() (any, error) {
 
 // --- 比较方法（返回 expr.Expr，见 #1、#2） ---
 
-// ColName 返回列名（不含表别名），供 builder 内部使用。
-func (c *Col[T]) ColName() string { return c.col }
+// ColName 返回列名（不含表别名），供 builder 内部与类型化的 UPSERT/UPDATE API 使用。
+// 值接收者的原因见 TableName。
+func (c Col[T]) ColName() string { return c.col }
 
 // ref 返回表别名.列名的原始形式（未 quote，render 时由 Renderer quote）。
+//
+// 列名来自 Register 时填充的元数据。实例上自己 new 出来的 Col 不带元数据
+// （Register 只填充 Table.Proto），用它构造表达式会得到空列名——过去这里
+// 静默生成 `WHERE "" = $1` 这样的非法 SQL，现在直接 panic 指向正确用法（fail-fast）。
 func (c Col[T]) ref() string {
+	if c.col == "" {
+		var zero T
+		panic(fmt.Sprintf(
+			"fusion: Col[%s] has no column metadata: build expressions from the registered table's Proto "+
+				"(e.g. Users.Proto.Name.Eq(\"x\")), not from a hand-made model instance",
+			reflect.TypeOf(zero),
+		))
+	}
 	if c.table != "" {
 		return c.table + "." + c.col
 	}
@@ -204,32 +226,27 @@ func (g GroupCol) RenderClause(d expr.Renderer) string { return d.QuoteCol(g.ref
 // derefAny 把 Col[T] 内的值（可能是指针）转换为 SQL 可接受的值。
 //
 // 三个分支（顺序关键）：
-//  1. nil 接口 → nil（NULL）
-//  2. typed-nil 指针（接口非 nil，底层指针 nil）→ nil（NULL）。
-//     必须在 driver.Valuer 分支之前判定：*uuid.UUID 等类型实现了 Valuer
-//     （值接收者方法），当接口持有 (*uuid.UUID)(nil) 时直接 x.Value() 会在
+//  1. nil 接口 / typed-nil 指针 → nil（NULL）。
+//     typed-nil 必须在 driver.Valuer 分支之前判定：*uuid.UUID 等类型实现了 Valuer
+//     （值接收者方法），当接口持有 (*uuid.UUID)(nil) 时直接调 Value() 会在
 //     nil 接收者上调值方法 → panic。Set(nil) 清空可空指针列会走此分支。
-//  3. driver.Valuer（非 nil）→ 调 Value()
-//  4. 其他指针 → 反射解引用
-func derefAny(v any) any {
+//  2. driver.Valuer（非 nil）→ 调 Value()，其 error 原样返回：
+//     自定义类型校验失败不能被静默写成 NULL（那会在库里留下一条看似成功的空值）。
+//  3. 其他指针 → 反射解引用
+func derefAny(v any) (any, error) {
 	if v == nil {
-		return nil
+		return nil, nil
 	}
-	// typed-nil 指针 → NULL（避免对 nil 指针调 Value() panic）
 	rv := reflect.ValueOf(v)
 	for rv.Kind() == reflect.Ptr || rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
-			return nil
+			return nil, nil
 		}
 		rv = rv.Elem()
 	}
 	// 解引用后的非指针值再走 Valuer / 原值
 	if x, ok := rv.Interface().(driver.Valuer); ok {
-		val, err := x.Value()
-		if err == nil {
-			return val
-		}
-		return nil
+		return x.Value()
 	}
-	return rv.Interface()
+	return rv.Interface(), nil
 }

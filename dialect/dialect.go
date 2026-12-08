@@ -21,7 +21,7 @@ type Dialect interface {
 	QuoteTable(name string) string
 
 	// SupportsReturning 报告该方言是否支持 INSERT/UPDATE/DELETE ... RETURNING。
-	// PostgreSQL/SQLite(3.35+): true；MySQL 旧版: false（退化为二次 SELECT）。
+	// PostgreSQL/SQLite(3.35+): true；MySQL: false（主键回填退回到 LastInsertId，整行回填按主键回读）。
 	SupportsReturning() bool
 
 	// UpsertOnConflict 渲染 UPSERT 的冲突子句。
@@ -50,15 +50,15 @@ type Dialect interface {
 	ConflictTarget(cols []string) string
 }
 
-// EscapeBytes 转义字符串字面量内的单引号（用于 raw SQL，慎用）。
-func EscapeBytes(s string) string {
-	out := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\'' {
-			out = append(out, '\'', '\'')
-			continue
-		}
-		out = append(out, s[i])
-	}
-	return string(out)
+// LastInsertIDPker 是可选的方言能力：让 Upsert 语句的 LastInsertId 在任何结果下都等于
+// 这一行真实的主键。没有 RETURNING 的数据库只能靠 LastInsertId 回填自增主键，而 MySQL 的
+// ON DUPLICATE KEY UPDATE 在“更新了已有行 / 值未变化”时给出的值并不可靠。
+//
+// Dialect 接口本身不变：自定义方言不实现它也能工作，只是主键回填退回到按受影响行数判断。
+// 目前由 MySQL 实现；builder 只在调用方要求回填某个未提供的整型主键时使用
+// （见 builder.InsertQuery.LastInsertIDPK）。
+type LastInsertIDPker interface {
+	// PrependLastInsertID 在方言自己渲染的 UPSERT 更新子句（UpsertOnConflict 的返回值）
+	// 最前面加上“pk = LAST_INSERT_ID(pk)”；pk 是裸列名。clause 不是更新子句时原样返回。
+	PrependLastInsertID(clause, pk string) string
 }

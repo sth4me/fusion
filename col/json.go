@@ -31,8 +31,8 @@ func (j *Json[T]) IsSet() bool { return j.set }
 // SQLValue 返回 SQL 值（JSON 字节），供 DML 参数使用。
 func (j *Json[T]) SQLValue() (any, error) { return j.Value() }
 
-// ColName 返回列名（由 meta.Register 填充）。
-func (j *Json[T]) ColName() string { return j.col }
+// ColName 返回列名（由 meta.Register 填充）。值接收者的原因见 Col.TableName。
+func (j Json[T]) ColName() string { return j.col }
 
 // SetMeta 由 meta.Register 反射调用，填充列名（实现 FieldDescriptor）。
 func (j *Json[T]) SetMeta(m meta.FieldMeta) { j.col = m.Column }

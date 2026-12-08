@@ -205,15 +205,77 @@ func TestOneNotFound(t *testing.T) {
 	}
 }
 
-func TestFieldIndexByName(t *testing.T) {
+// TestFieldIndexPath 列路由改用元数据里的字段路径（支持嵌入结构体）。
+func TestFieldIndexPath(t *testing.T) {
 	m := getMeta()
-	if idx := fieldIndexByName(m, "ID"); idx != 0 {
-		t.Errorf("ID idx got %d, want 0", idx)
+	if p := m.FieldByName("ID").IndexPath; len(p) != 1 || p[0] != 0 {
+		t.Errorf("ID path got %v, want [0]", p)
 	}
-	if idx := fieldIndexByName(m, "Name"); idx != 1 {
-		t.Errorf("Name idx got %d, want 1", idx)
+	if p := m.FieldByName("Name").IndexPath; len(p) != 1 || p[0] != 1 {
+		t.Errorf("Name path got %v, want [1]", p)
 	}
-	if idx := fieldIndexByName(m, "Nonexistent"); idx != -1 {
-		t.Errorf("nonexistent idx got %d, want -1", idx)
+	if m.FieldByName("Nonexistent") != nil {
+		t.Error("nonexistent field should be nil")
 	}
 }
+
+// embBase 是嵌入的 mixin。
+type embBase struct {
+	ID   col.Col[int64]
+	Name col.Col[string]
+}
+
+// embRow 嵌入 embBase：字段应被展开为普通列，路由走 IndexPath。
+type embRow struct {
+	embBase
+	Age col.Col[int]
+}
+
+// TestScanEmbeddedStruct 嵌入结构体（mixin）里的字段可以被正常扫描。
+func TestScanEmbeddedStruct(t *testing.T) {
+	m := meta.Register[embRow]("emb_rows").Meta
+	fm := m.FieldByName("ID")
+	if fm == nil || len(fm.IndexPath) != 2 {
+		t.Fatalf("ID should be routed through the embedded struct, got %+v", fm)
+	}
+	rows := &fakeRows{
+		cols: []string{"id", "name", "age"},
+		data: [][]any{{int64(1), "a", 7}, {int64(2), "b", 8}},
+	}
+	out, err := All[embRow](rows, m)
+	if err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(out) != 2 || out[0].ID.Get() != 1 || out[0].Name.Get() != "a" || out[0].Age.Get() != 7 ||
+		out[1].ID.Get() != 2 || out[1].Name.Get() != "b" || out[1].Age.Get() != 8 {
+		t.Errorf("embedded struct rows not scanned correctly: %+v", out)
+	}
+}
+
+// TestCursorStream Cursor 逐行读取：每行拿到独立的值，Err 为 nil。
+func TestCursorStream(t *testing.T) {
+	rows := &fakeRows{
+		cols: []string{"id", "name", "age", "email"},
+		data: [][]any{{int64(1), "a", 1, nil}, {int64(2), "b", 2, "b@e.com"}},
+	}
+	c, err := NewCursor[tRow](rows, getMeta())
+	if err != nil {
+		t.Fatalf("NewCursor: %v", err)
+	}
+	var got []tRow
+	for c.Next() {
+		got = append(got, c.Get())
+	}
+	if err := c.Err(); err != nil {
+		t.Fatalf("Err: %v", err)
+	}
+	if len(got) != 2 || got[0].Name.Get() != "a" || got[1].Email.Get() == nil || *got[1].Email.Get() != "b@e.com" {
+		t.Errorf("cursor rows wrong: %+v", got)
+	}
+	// 第一行的可空字段不能被第二行的值"串"过去（行元素复用时必须先清零）
+	if got[0].Email.Get() != nil {
+		t.Errorf("row 0 email should stay nil, got %q", *got[0].Email.Get())
+	}
+}
+
+func strp(s string) *string { return &s }

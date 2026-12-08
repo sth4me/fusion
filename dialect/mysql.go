@@ -1,5 +1,7 @@
 package dialect
 
+import "strings"
+
 // MySQL 实现现代 MySQL 方言。
 //
 // 关于 RETURNING：MySQL 全系列（含 8.0）**不支持** INSERT/UPDATE/DELETE ... RETURNING。
@@ -55,3 +57,16 @@ func (*MySQL) ConflictTarget(_ []string) string { return "" }
 // INSERT IGNORE 语义不等价（忽略所有错误而非仅唯一键冲突），不做近似实现。
 // 返回空串，调用方（query.DoNothing）检测后报错，指导用户用 Raw 兜底。
 func (*MySQL) UpsertDoNothing(_ []string) string { return "" }
+
+// PrependLastInsertID 在 ON DUPLICATE KEY UPDATE 子句的最前面加上 `pk` = LAST_INSERT_ID(`pk`)。
+// 这一句不改变主键的值，但让 LastInsertId 在“插入新行 / 更新了已有行 / 值未变化”三种结果下
+// 都等于这一行的主键（不加时只有第一种结果可靠，按受影响行数区分又会被 clientFoundRows 打乱）。
+// pk 必须是整型列：LAST_INSERT_ID(expr) 遇到非整数值会报错（调用方 query 包负责判断）。
+func (m *MySQL) PrependLastInsertID(clause, pk string) string {
+	const head = " ON DUPLICATE KEY UPDATE "
+	if !strings.HasPrefix(clause, head) {
+		return clause
+	}
+	c := m.QuoteIdent(pk)
+	return head + c + " = LAST_INSERT_ID(" + c + "), " + clause[len(head):]
+}
