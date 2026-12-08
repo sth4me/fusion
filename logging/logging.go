@@ -48,7 +48,10 @@ type QueryInfo struct {
 }
 
 // QueryHook 查询拦截器。在每个 SQL 执行完成后被调用，可拿到完整 QueryInfo。
-// 返回 error 会向上传递（不常见，主要用于拦截式审计）。
+//
+// 钩子在 SQL 执行**之后**触发，所以它无法阻止或改写语句。钩子返回的 error 不会使调用方
+// 的查询/写入失败（语句已经生效，向上返回会让调用方误以为没写入而重试，造成重复写入），
+// 而是以 Warn 级记一条日志；需要告警的话请在钩子里自行上报。
 type QueryHook func(ctx context.Context, info QueryInfo) error
 
 var (
@@ -106,9 +109,9 @@ func isSensitiveColumn(col string) bool {
 }
 
 // redactArgs 把 info.Args 中对应敏感列的值替换为 "***"。
-// 通过扫描 SQL 把每个占位符（? 或 $N）映射到其列名，再判断是否敏感。
-// 覆盖常见模式：col OP ?、col IN/BETWEEN ?。INSERT VALUES 的列映射较复杂，
-// 当前按"VALUES 区域内无法可靠定位列"保守不脱敏（用户可用 AddQueryHook 自行处理）。
+// 通过"占位符 → 列名"映射判断每个实参属于哪一列（见 redact.go）：fusion 生成的 SQL
+// 标识符带引号、用户 Raw SQL 的标识符多数不带引号，两种都支持；INSERT 的 VALUES 区按
+// 列位置映射，其后的 ON CONFLICT SET 子句按比较运算符识别。
 func redactArgs(sqlStr string, args []any) []any {
 	if len(args) == 0 {
 		return args
@@ -193,8 +196,11 @@ func LogQuery(ctx context.Context, info QueryInfo) {
 		if h == nil {
 			continue
 		}
-		// 注：QueryHook 的 error 不影响日志记录本身，向上传递由调用方决定
-		_ = h(ctx, info)
+		if err := h(ctx, info); err != nil {
+			// SQL 已经生效，钩子的 error 不能让调用方误以为语句失败；记 Warn 交给告警通道。
+			lg.Warn("fusion: query hook failed",
+				slog.String("op", info.Op), slog.String("sql", info.SQL), slog.Any("err", err))
+		}
 	}
 
 	// 2. 记录 slog（按内容选级别）
@@ -253,6 +259,33 @@ func loggerFromCtx(ctx context.Context) (*slog.Logger, time.Duration, bool) {
 	return nil, 0, false
 }
 
+// Override 是某个执行器专属的日志配置：Logger 为 nil 用全局 logger，Slow < 0 用全局慢阈值。
+// 它跟着执行器走（见 Overrider），调用方不必为了日志再手动包一层 ctx。
+type Override struct {
+	Logger *slog.Logger
+	Slow   time.Duration
+}
+
+// Ctx 把覆盖挂到 ctx。
+func (o *Override) Ctx(ctx context.Context) context.Context {
+	return WithOverride(ctx, o.Logger, o.Slow)
+}
+
+// Overrider 由携带日志覆盖的执行器实现（fusion.Engine 交给查询层的 DB 即是）。
+// 查询层在执行前调用 LoggingCtx，Engine 的 logger/慢阈值随执行器自动生效。
+type Overrider interface {
+	LoggingCtx(ctx context.Context) context.Context
+}
+
+// CtxFrom 返回带 execer 日志覆盖的 ctx：execer 实现了 Overrider 就挂上它的配置，
+// 否则原样返回。ctx 里已有的覆盖会被 execer 的覆盖替换（以真正执行语句的执行器为准）。
+func CtxFrom(ctx context.Context, execer any) context.Context {
+	if o, ok := execer.(Overrider); ok {
+		return o.LoggingCtx(ctx)
+	}
+	return ctx
+}
+
 // discardHandler 丢弃所有日志的 slog.Handler（用于 SetLogger(nil) 或静默场景）。
 type discardHandler struct{}
 
@@ -290,6 +323,7 @@ type debugSQLHandler struct {
 	w     io.Writer
 	level slog.Leveler
 	attrs []slog.Attr // WithAttrs 预绑定属性
+	mu    sync.Mutex  // 串行化写入，避免并发查询的日志行交错
 }
 
 func (h *debugSQLHandler) Enabled(_ context.Context, lvl slog.Level) bool {
@@ -383,7 +417,9 @@ func (h *debugSQLHandler) Handle(_ context.Context, r slog.Record) error {
 	}
 	b.WriteByte('\n')
 
+	h.mu.Lock()
 	_, err := h.w.Write([]byte(b.String()))
+	h.mu.Unlock()
 	return err
 }
 
@@ -410,220 +446,6 @@ func isNoRowsErr(err error) bool {
 	return errors.Is(err, sql.ErrNoRows)
 }
 
-// mapPlaceholdersToColumns 扫描 SQL，返回每个占位符（按出现顺序）对应的列名。
-// 无法定位的占位符对应空串（不脱敏）。
-//
-// 支持的模式：
-//   - col OP ?          （OP ∈ =, <>, !=, >, >=, <, <=, LIKE, IS）
-//   - col IN (?, ?, ...)（区间内所有 ? 都归到 col）
-//   - col BETWEEN ? AND ?
-//   - INSERT INTO t (col1, col2, ...) VALUES (?, ?), (?, ?)...（按列位置循环映射）
-func mapPlaceholdersToColumns(sqlStr string) []string {
-	// INSERT 路径：解析列列表 + VALUES 区域，按位置循环映射占位符到列名
-	if cols, ok := parseInsertColumns(sqlStr); ok {
-		return mapInsertPlaceholders(sqlStr, cols)
-	}
-	var out []string
-	low := strings.ToLower(sqlStr)
-	i := 0
-	n := len(sqlStr)
-	currentCol := "" // 当前生效的列名上下文
-	for i < n {
-		// 跳过字符串字面量/注释（其内的 ?/$N 不是占位符，也不影响列上下文）
-		if next := expr.SkipNonCode(sqlStr, i); next > i {
-			i = next
-			continue
-		}
-		ch := sqlStr[i]
-		// 占位符 ? 或 $N
-		if ch == '?' {
-			out = append(out, currentCol)
-			i++
-			continue
-		}
-		if ch == '$' && i+1 < n && sqlStr[i+1] >= '1' && sqlStr[i+1] <= '9' {
-			j := i + 1
-			for j < n && sqlStr[j] >= '0' && sqlStr[j] <= '9' {
-				j++
-			}
-			out = append(out, currentCol)
-			i = j
-			continue
-		}
-		// 识别标识符 token（字母/下划线开头，含字母数字下划线），可能带点（table.col）
-		if isIdentStart(ch) {
-			j := i
-			for j < n && isIdentPart(sqlStr[j]) {
-				j++
-			}
-			tokLow := strings.ToLower(low[i:j])
-			// 跳过关键字（它们不是列名）
-			if isSQLKeyword(tokLow) {
-				// 特殊：IN / BETWEEN 后的列上下文保持（col IN (...)）
-				i = j
-				continue
-			}
-			// 这是一个列名候选。检查后续是否紧跟 OP / IN / BETWEEN。
-			// 跳过空白
-			k := j
-			for k < n && (sqlStr[k] == ' ' || sqlStr[k] == '\t' || sqlStr[k] == '\n' || sqlStr[k] == '\r') {
-				k++
-			}
-			if k < n {
-				nextLow := strings.ToLower(low[k:])
-				if hasPrefixAny(nextLow, "=", "<>", "!=", ">=", "<=", ">", "<") ||
-					strings.HasPrefix(nextLow, "like ") || strings.HasPrefix(nextLow, "is ") ||
-					strings.HasPrefix(nextLow, "in ") || strings.HasPrefix(nextLow, "in(") ||
-					strings.HasPrefix(nextLow, "between ") {
-					// 该列名后接比较/IN/BETWEEN/LIKE/IS → 设为当前列上下文
-					currentCol = tokLow
-					i = j
-					continue
-				}
-			}
-			// 非列名上下文：清空（避免上一个列串到无关占位符）
-			currentCol = ""
-			i = j
-			continue
-		}
-		// 其他字符（标点/空白）：逗号、右括号等会"断开"列上下文（IN 列表结束时）
-		if ch == ',' || ch == ')' {
-			// IN (?, ?, ?) 的逗号之间保持列上下文；右括号结束
-			if ch == ')' {
-				currentCol = ""
-			}
-			// 逗号：若在 IN 列表内，保持 currentCol；否则清空。简单处理：保留（IN 场景）
-		}
-		i++
-	}
-	return out
-}
-
-func isIdentStart(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-}
-
-func isIdentPart(c byte) bool {
-	return isIdentStart(c) || (c >= '0' && c <= '9') || c == '.'
-}
-
-// isSQLKeyword 报告 token 是否为不应作为列名的 SQL 关键字。
-func isSQLKeyword(tok string) bool {
-	switch tok {
-	case "select", "from", "where", "and", "or", "not", "in", "between",
-		"like", "is", "null", "values", "insert", "into", "update", "set",
-		"delete", "join", "on", "as", "order", "by", "group", "having",
-		"limit", "offset", "distinct", "case", "when", "then", "else", "end":
-		return true
-	}
-	return false
-}
-
-func hasPrefixAny(s string, prefixes ...string) bool {
-	for _, p := range prefixes {
-		if strings.HasPrefix(s, p) {
-			return true
-		}
-	}
-	return false
-}
-
-// parseInsertColumns 尝试从 `INSERT INTO <table> (col1, col2, ...) VALUES` 中
-// 解析出列名列表。匹配返回 (cols, true)；否则 (nil, false)。
-// 仅识别显式列列表形式；`INSERT INTO t VALUES`（无列列表）返回 false。
-func parseInsertColumns(sqlStr string) ([]string, bool) {
-	low := strings.ToLower(sqlStr)
-	// 找 "insert into"
-	idx := strings.Index(low, "insert into")
-	if idx != 0 {
-		return nil, false
-	}
-	// 跳过 "insert into" + 表名（到第一个 '(' ）
-	i := idx + len("insert into")
-	for i < len(sqlStr) && sqlStr[i] != '(' {
-		i++
-	}
-	if i >= len(sqlStr) {
-		return nil, false
-	}
-	// 解析 () 内的列名（逗号分隔，去空白）
-	i++ // 跳过 '('
-	colStart := i
-	var cols []string
-	depth := 0
-	for i < len(sqlStr) {
-		// 跳过字面量/注释（避免表名带引号等干扰）
-		if next := expr.SkipNonCode(sqlStr, i); next > i {
-			i = next
-			continue
-		}
-		c := sqlStr[i]
-		if c == '(' {
-			depth++
-		} else if c == ')' {
-			if depth == 0 {
-				// 列列表结束
-				if colStart < i {
-					cols = append(cols, strings.TrimSpace(sqlStr[colStart:i]))
-				}
-				return cols, len(cols) > 0
-			}
-			depth--
-		} else if c == ',' && depth == 0 {
-			cols = append(cols, strings.TrimSpace(sqlStr[colStart:i]))
-			colStart = i + 1
-		}
-		i++
-	}
-	return nil, false
-}
-
-// mapInsertPlaceholders 在 INSERT 语句的 VALUES 区域内，按列位置循环把占位符映射到列名。
-// 形如 INSERT INTO t (a, b) VALUES (?, ?), (?, ?) → [a, b, a, b]。
-// VALUES 区域以 "values" 关键字后开始；非占位符的字面量（如 NULL、数字）跳过但不占列位。
-func mapInsertPlaceholders(sqlStr string, cols []string) []string {
-	low := strings.ToLower(sqlStr)
-	vIdx := strings.Index(low, " values")
-	if vIdx < 0 {
-		vIdx = strings.Index(low, ") values")
-	}
-	if vIdx < 0 {
-		return nil
-	}
-	// 从 values 后开始扫描占位符
-	i := vIdx + 7
-	if i > len(sqlStr) {
-		i = len(sqlStr)
-	}
-	var out []string
-	colPos := 0 // 当前占位符在列列表中的位置（循环）
-	for i < len(sqlStr) {
-		if next := expr.SkipNonCode(sqlStr, i); next > i {
-			i = next
-			continue
-		}
-		c := sqlStr[i]
-		if c == '?' {
-			out = append(out, cols[colPos%len(cols)])
-			colPos++
-			i++
-			continue
-		}
-		if c == '$' && i+1 < len(sqlStr) && sqlStr[i+1] >= '1' && sqlStr[i+1] <= '9' {
-			j := i + 1
-			for j < len(sqlStr) && sqlStr[j] >= '0' && sqlStr[j] <= '9' {
-				j++
-			}
-			out = append(out, cols[colPos%len(cols)])
-			colPos++
-			i = j
-			continue
-		}
-		i++
-	}
-	return out
-}
-
 // RenderSQL 把占位符 SQL 模板（含 ? 或 $N）按顺序替换为 args 的 SQL 字面量，
 // 输出可直接阅读的完整 SQL（仅供日志/调试展示，不送驱动执行）。
 //
@@ -638,6 +460,9 @@ func RenderSQL(sqlStr string, args []any) string {
 	if len(args) == 0 {
 		return sqlStr
 	}
+	// 位置风格（含 $N）：第 N 个占位符取第 N 个实参，同一位置可重复出现；
+	// 其中的 ? 是 jsonb 运算符，原样保留。顺序风格：? 依出现顺序取实参。
+	posix := hasPositional(sqlStr)
 	var b strings.Builder
 	b.Grow(len(sqlStr) + 32)
 	n := len(sqlStr)
@@ -651,7 +476,7 @@ func RenderSQL(sqlStr string, args []any) string {
 			continue
 		}
 		ch := sqlStr[i]
-		if ch == '?' {
+		if ch == '?' && !posix {
 			if argIdx < len(args) {
 				b.WriteString(sqlLiteral(args[argIdx]))
 				argIdx++
@@ -667,9 +492,12 @@ func RenderSQL(sqlStr string, args []any) string {
 			for j < n && sqlStr[j] >= '0' && sqlStr[j] <= '9' {
 				j++
 			}
-			if argIdx < len(args) {
-				b.WriteString(sqlLiteral(args[argIdx]))
-				argIdx++
+			pos := 0
+			for k := i + 1; k < j; k++ {
+				pos = pos*10 + int(sqlStr[k]-'0')
+			}
+			if pos >= 1 && pos <= len(args) {
+				b.WriteString(sqlLiteral(args[pos-1]))
 			} else {
 				b.WriteString(sqlStr[i:j])
 			}
