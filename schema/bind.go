@@ -2,6 +2,8 @@ package schema
 
 import (
 	"fmt"
+	"reflect"
+	"strings"
 
 	"github.com/sth4me/fusion/meta"
 )
@@ -10,14 +12,16 @@ import (
 type DiffKind string
 
 const (
+	// DiffTableMissing：模型对应的表在 Catalog 里找不到（没有内省，或库里确实没有）。
+	DiffTableMissing DiffKind = "table_missing"
 	// DiffMissingColumn：数据库有该列但模型没有（可能漏写字段或表新增了列）。
 	DiffMissingColumn DiffKind = "missing_column"
 	// DiffModelExtraColumn：模型有该字段但数据库没有（模型多写了字段或表缺列）。
 	DiffModelExtraColumn DiffKind = "model_extra_column"
 	// DiffPKMismatch：主键集合不一致（顺序或数量不同）。
 	DiffPKMismatch DiffKind = "pk_mismatch"
-	// DiffNullableMismatch：可空性不一致（模型用 *T 表示可空，但列 NOT NULL；或反之）。
-	// 仅做"软提示"——通过列的 Nullable 与模型字段的指针性比对。当前为启发式，可能漏报。
+	// DiffNullableMismatch：数据库列允许 NULL，模型却用非指针的 Col[T] 接收。
+	// 读到 NULL 时字段被置为零值，与真实的零值无法区分。只在 Options.Nullable 开启时比对。
 	DiffNullableMismatch DiffKind = "nullable_mismatch"
 )
 
@@ -30,6 +34,15 @@ type Diff struct {
 	Column string // 涉及列名（适用时）
 }
 
+// Options 控制 Bind 的比对项。零值只做结构比对（列集合、主键），与历史行为一致。
+type Options struct {
+	// Nullable 开启可空性比对（DiffNullableMismatch）。
+	//
+	// 默认不开：业务上保证有值的可空列很常见，把它算进差异会让启动期的 MustBind 直接 panic。
+	// 确实想抓“NULL 被静默读成零值”的模型时再打开，配合 BindWith / MustBindWith 使用。
+	Nullable bool
+}
+
 // Bind 比较已注册模型（meta.TableOf）与数据库内省结果（Catalog），返回所有差异。
 // 空 Diff 切片表示完全一致。表在 Catalog 中不存在返回一个 DiffTableMissing 差异。
 //
@@ -39,13 +52,18 @@ type Diff struct {
 //	diffs := schema.Bind(cat, Users)
 //	if len(diffs) > 0 { /* 漂移，可选 panic / log */ }
 func Bind(cat *Catalog, tab meta.TableOf) []Diff {
+	return BindWith(cat, tab, Options{})
+}
+
+// BindWith 同 Bind，并按 opts 追加比对项（如可空性）。
+func BindWith(cat *Catalog, tab meta.TableOf, opts Options) []Diff {
 	mm := tab.ModelMeta()
 	st := cat.Table(mm.Table)
 	var diffs []Diff
 	if st == nil {
 		diffs = append(diffs, Diff{
 			Table:  mm.Table,
-			Kind:   "table_missing",
+			Kind:   DiffTableMissing,
 			Detail: fmt.Sprintf("table %q not found in catalog (not introspected?)", mm.Table),
 			Model:  mm.Type.String(),
 		})
@@ -102,7 +120,45 @@ func Bind(cat *Catalog, tab meta.TableOf) []Diff {
 		})
 	}
 
+	// 3. 可空性（可选）：只报“有损”的方向——数据库列允许 NULL，模型却用非指针的 Col[T] 接收。
+	//    反方向（模型用 *T、列 NOT NULL）无害，不报。
+	if opts.Nullable {
+		for i := range mm.Columns {
+			f := &mm.Columns[i]
+			if f.IsSoftDelete || f.IsPrimaryKey {
+				// deleted_at：NULL 表示未删除，本来就该是可空列；
+				// 主键不可能为 NULL（SQLite 的 INTEGER PRIMARY KEY 在 PRAGMA table_info 里 notnull=0，是假阳性）。
+				continue
+			}
+			c := st.Column(f.Column)
+			if c == nil || !c.Nullable {
+				continue
+			}
+			if modelColumnNullable(mm.Type.FieldByIndex(f.IndexPath).Type) {
+				continue
+			}
+			diffs = append(diffs, Diff{
+				Table: mm.Table,
+				Kind:  DiffNullableMismatch,
+				Detail: fmt.Sprintf("DB column %q is nullable but model field %q is %s (NULL is read as the zero value; use col.Col[*T] to tell them apart)",
+					f.Column, f.FieldName, mm.Type.FieldByIndex(f.IndexPath).Type.String()),
+				Model:  mm.Type.String(),
+				Column: f.Column,
+			})
+		}
+	}
+
 	return diffs
+}
+
+// modelColumnNullable 报告字段类型是否用指针表示可空（col.Col[*T]）。
+// 只对 col.Col[…] 下结论；其它字段类型（如 col.Json）不参与比对。
+func modelColumnNullable(t reflect.Type) bool {
+	s := t.String()
+	if !strings.HasPrefix(s, "col.Col[") {
+		return true
+	}
+	return strings.HasPrefix(s, "col.Col[*")
 }
 
 // modelPrimaryKeySet 返回模型的所有 IsPrimaryKey 列名（保持声明顺序）。
