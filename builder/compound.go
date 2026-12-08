@@ -49,22 +49,13 @@ func BuildCompound(cq CompoundQuery, d dialect.Dialect) (string, []any) {
 		}
 	}
 	// 单一 renderer 顺序渲染各 arm，保证占位符编号连续。
-	aliasMap := map[string]string{}
-	r := &renderer{d: d, aliasMap: aliasMap}
+	r := &renderer{d: d, aliasMap: map[string]string{}, aliases: map[string]bool{}}
 
 	parts := make([]string, 0, len(cq.Arms))
 	for _, arm := range cq.Arms {
-		// 每条 arm 重置 aliasMap（避免跨 arm 串）
-		for k := range aliasMap {
-			delete(aliasMap, k)
-		}
-		if arm.Query.Alias != "" && arm.Meta != nil {
-			aliasMap[arm.Meta.Table] = arm.Query.Alias
-		}
-		for _, j := range arm.Query.Joins {
-			if j.Alias != "" {
-				aliasMap[j.Table] = j.Alias
-			}
+		// 每条 arm 重置别名映射（避免跨 arm 串）
+		if arm.Meta != nil {
+			r.setAliases(arm.Meta, arm.Query)
 		}
 		// arm 不渲染尾部 ORDER/LIMIT/OFFSET/锁（由整体 Tail 控制）：拷贝并清零
 		armQ := arm.Query
