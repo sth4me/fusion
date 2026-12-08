@@ -34,6 +34,10 @@ func (SQLite) ExcludedRef(col string) string { return "excluded." + col }
 func (SQLite) ConflictTarget(cols []string) string { return "(" + joinCSV(cols) + ")" }
 
 // UpsertDoNothing 渲染 SQLite 的"冲突即忽略"子句（语法同 PG）。
+// conflictCols 为空时渲染为不带冲突目标的 ON CONFLICT DO NOTHING。
 func (SQLite) UpsertDoNothing(conflictCols []string) string {
+	if len(conflictCols) == 0 {
+		return " ON CONFLICT DO NOTHING"
+	}
 	return " ON CONFLICT (" + joinCSV(conflictCols) + ") DO NOTHING"
 }

@@ -284,8 +284,16 @@ func (l leafNode) render(_ nodeKind, d Renderer) string {
 	if l.s.op == "IS NULL" || l.s.op == "IS NOT NULL" {
 		return col + " " + l.s.op
 	}
-	if len(l.s.multi) > 0 {
-		// IN (?, ?, ?)
+	if l.s.op == "IN" || l.s.op == "NOT IN" {
+		// 空列表：IN 恒假、NOT IN 恒真（标准语义）。
+		// 不能落到下面的单值分支——那里会渲染成 "col IN ?" 的非法 SQL。
+		if len(l.s.multi) == 0 {
+			if l.s.op == "IN" {
+				return "1 = 0"
+			}
+			return "1 = 1"
+		}
+		// IN (?, ?)
 		ph := make([]string, len(l.s.multi))
 		for i, v := range l.s.multi {
 			d.AddParam(v)
@@ -558,6 +566,26 @@ func Excluded(col string) UpsertValue { return upExcluded{col: col} }
 // Column 引用当前表已有行的列值（用于累加场景，如 stocks.col）。
 // table 可空（仅传 col 表示单表当前行）。
 func Column(table, col string) UpsertValue { return upTableCol{table: table, col: col} }
+
+// ColumnNamer 是列描述符的最小接口（*col.Col[T] 实现）。
+// 传 Table.Proto 上的字段即可，例如 Stocks.Proto.Qty。
+type ColumnNamer interface{ ColName() string }
+
+// ColumnRef 是带表名的列描述符（*col.Col[T] 实现）。
+type ColumnRef interface {
+	ColName() string
+	TableName() string
+}
+
+// ExcludedCol 同 Excluded，但直接传列描述符：expr.ExcludedCol(Stocks.Proto.Qty)。
+func ExcludedCol(c ColumnNamer) UpsertValue { return Excluded(c.ColName()) }
+
+// OwnCol 引用"当前行已有的列值"（累加/累减的左操作数）：
+//
+//	Update(Stocks, db, &s).SetExpr(Stocks.Proto.Qty, expr.Sub(expr.OwnCol(Stocks.Proto.Qty), expr.Literal(1)))
+//
+// 表名取自描述符元数据；在单表 UPDATE / UPSERT 里由 builder 按别名规则渲染。
+func OwnCol(c ColumnRef) UpsertValue { return upTableCol{table: c.TableName(), col: c.ColName()} }
 
 // Literal 字面量值（参数化，防 SQL 注入）。
 func Literal(v any) UpsertValue { return upRaw{sql: "?", args: []any{v}} }

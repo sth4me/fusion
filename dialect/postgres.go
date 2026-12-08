@@ -34,6 +34,10 @@ func (Postgres) ExcludedRef(col string) string { return "excluded." + col }
 func (Postgres) ConflictTarget(cols []string) string { return "(" + joinCSV(cols) + ")" }
 
 // UpsertDoNothing 渲染 PG 的"冲突即忽略"子句。
+// conflictCols 为空时渲染为不带冲突目标的 ON CONFLICT DO NOTHING（任意唯一约束冲突都忽略）。
 func (Postgres) UpsertDoNothing(conflictCols []string) string {
+	if len(conflictCols) == 0 {
+		return " ON CONFLICT DO NOTHING"
+	}
 	return " ON CONFLICT (" + joinCSV(conflictCols) + ") DO NOTHING"
 }

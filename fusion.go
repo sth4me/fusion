@@ -144,7 +144,10 @@ func DeleteByIDs[T any](t *meta.Table[T], db DB, ids map[string]any) *query.Dele
 // Raw 执行原始 SQL，扫描进 *[]T。out 必须指向已注册模型类型的切片。
 // 这是兜底机制（见设计目标：最终允许 raw 语句）。
 func Raw[T any](out *[]T, ctx context.Context, db DB, sqlStr string, args ...any) error {
-	t := meta.LookupOrCreateDefault[T]()
+	m, err := meta.Analyze[T]() // 按类型现场分析，不占用“类型→表名”注册表槽位
+	if err != nil {
+		return err
+	}
 	start := time.Now()
 	rows, err := db.QueryContext(ctx, sqlStr, args...)
 	if err != nil {
@@ -152,7 +155,7 @@ func Raw[T any](out *[]T, ctx context.Context, db DB, sqlStr string, args ...any
 		return fmt.Errorf("fusion: raw query: %w", err)
 	}
 	defer rows.Close()
-	res, err := scan.All[T](rows, t.Meta)
+	res, err := scan.All[T](rows, m)
 	logging.LogQuery(ctx, logging.QueryInfo{Op: "SELECT", SQL: sqlStr, Args: args, Duration: time.Since(start), RowsAffected: int64(len(res)), Err: err})
 	if err != nil {
 		return err
@@ -184,7 +187,10 @@ func Exec(ctx context.Context, db DB, sqlStr string, args ...any) (sql.Result, e
 // 兼具 Exec（写）与 Raw（扫描）的能力，适合 INSERT ... RETURNING "id" 之类场景。
 // out 必须指向已注册模型类型的切片。
 func ExecReturning[T any](out *[]T, ctx context.Context, db DB, sqlStr string, args ...any) error {
-	t := meta.LookupOrCreateDefault[T]()
+	m, err := meta.Analyze[T]() // 按类型现场分析，不占用“类型→表名”注册表槽位
+	if err != nil {
+		return err
+	}
 	start := time.Now()
 	rows, err := db.QueryContext(ctx, sqlStr, args...)
 	if err != nil {
@@ -192,7 +198,7 @@ func ExecReturning[T any](out *[]T, ctx context.Context, db DB, sqlStr string, a
 		return fmt.Errorf("fusion: exec returning: %w", err)
 	}
 	defer rows.Close()
-	res, err := scan.All[T](rows, t.Meta)
+	res, err := scan.All[T](rows, m)
 	logging.LogQuery(ctx, logging.QueryInfo{Op: "EXEC", SQL: sqlStr, Args: args, Duration: time.Since(start), RowsAffected: int64(len(res)), Err: err})
 	if err != nil {
 		return err

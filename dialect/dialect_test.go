@@ -87,3 +87,27 @@ func TestUpsertDiff(t *testing.T) {
 		t.Errorf("sqlite should match pg syntax, got %q", sl)
 	}
 }
+
+// TestPrependLastInsertID：LAST_INSERT_ID(pk) 放在 ON DUPLICATE KEY UPDATE 的最前面，列名照常引用。
+func TestPrependLastInsertID(t *testing.T) {
+	// *MySQL 实现了可选能力（编译期检查）；默认单例上能取到它
+	var _ LastInsertIDPker = (*MySQL)(nil)
+	m, ok := MySQLDialect.(LastInsertIDPker)
+	if !ok {
+		t.Fatal("MySQLDialect should implement LastInsertIDPker")
+	}
+	got := m.PrependLastInsertID(MySQLDialect.UpsertOnConflict(nil, []string{"`name`"}), "id")
+	if want := " ON DUPLICATE KEY UPDATE `id` = LAST_INSERT_ID(`id`), `name` = VALUES(`name`)"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	// 列名含需要转义的字符时同样引用
+	if got := m.PrependLastInsertID(" ON DUPLICATE KEY UPDATE `a` = 1", "select"); got != " ON DUPLICATE KEY UPDATE `select` = LAST_INSERT_ID(`select`), `a` = 1" {
+		t.Errorf("quoted name: %q", got)
+	}
+	// 不是这个方言的更新子句：原样返回（不会被误拼到别的子句上）
+	for _, clause := range []string{"", " ON CONFLICT (\"id\") DO UPDATE SET \"name\" = excluded.\"name\""} {
+		if got := m.PrependLastInsertID(clause, "id"); got != clause {
+			t.Errorf("clause %q: got %q", clause, got)
+		}
+	}
+}

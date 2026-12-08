@@ -288,21 +288,21 @@ func TestDerefAny_TypedNilPointer_DriverValuer(t *testing.T) {
 	// 旧版：走 driver.Valuer → (*fakeValuer)(nil).Value() panic。
 	// 修复后：返回 nil（SQL NULL）。
 	var p *fakeValuer // nil
-	got := derefAny(p)
+	got, _ := derefAny(p)
 	if got != nil {
 		t.Errorf("typed-nil *fakeValuer 应返回 nil（SQL NULL），实际 %v", got)
 	}
 }
 
 func TestDerefAny_NilInterface(t *testing.T) {
-	if got := derefAny(nil); got != nil {
+	if got, _ := derefAny(nil); got != nil {
 		t.Errorf("nil 接口应返回 nil，实际 %v", got)
 	}
 }
 
 func TestDerefAny_NonNilValuer(t *testing.T) {
 	v := fakeValuer{raw: "abc"}
-	got := derefAny(v)
+	got, _ := derefAny(v)
 	if got != "abc" {
 		t.Errorf("非 nil Valuer 应返回 Value() 结果 abc，实际 %v", got)
 	}
@@ -311,7 +311,7 @@ func TestDerefAny_NonNilValuer(t *testing.T) {
 func TestDerefAny_NilPointerToPlainType(t *testing.T) {
 	// *string（不实现 Valuer）的 typed-nil → nil（走反射解引用分支）
 	var s *string
-	got := derefAny(s)
+	got, _ := derefAny(s)
 	if got != nil {
 		t.Errorf("typed-nil *string 应返回 nil，实际 %v", got)
 	}
@@ -319,14 +319,14 @@ func TestDerefAny_NilPointerToPlainType(t *testing.T) {
 
 func TestDerefAny_NonNilPointerToPlainType(t *testing.T) {
 	s := "hello"
-	got := derefAny(&s)
+	got, _ := derefAny(&s)
 	if got != "hello" {
 		t.Errorf("非 nil *string 应解引用为 hello，实际 %v", got)
 	}
 }
 
 func TestDerefAny_PlainValue(t *testing.T) {
-	got := derefAny(42)
+	got, _ := derefAny(42)
 	if got != 42 {
 		t.Errorf("普通值 42 应原样返回，实际 %v", got)
 	}

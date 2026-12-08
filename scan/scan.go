@@ -2,6 +2,7 @@
 //
 // 全包装方案下，模型字段是 col.Col[T]，它们实现 sql.Scanner（见 col 包）。
 // scan 包按结果集列名路由到对应字段，构造 []any 调用 rows.Scan。
+// 列→字段的路由对每个结果集只计算一次；行元素与扫描目标在行间复用。
 //
 // 详见 docs/DESIGN.md 决策 1。
 package scan
@@ -9,6 +10,7 @@ package scan
 import (
 	"database/sql"
 	"fmt"
+	"io"
 	"reflect"
 
 	"github.com/sth4me/fusion/logging"
@@ -28,117 +30,144 @@ type Rows interface {
 	Err() error
 }
 
-// All 把 rows 扫描进 *[]T，逐行扫描直至 Next 返回 false。
-// model 必须是已注册的模型类型（字段为 col.Col[T]）。
-//
-// 路由：rows 列名 → ModelMeta.byCol → 结构体字段 → *Col[T]（Scanner）。
-func All[T any](rows Rows, m *meta.ModelMeta) ([]T, error) {
+// rowScanner 是流式扫描的内部实现：列路由只算一次，行元素与扫描目标在行间复用。
+type rowScanner struct {
+	rows Rows
+	elem reflect.Value // 复用的行元素（指向结构体）
+	rv   reflect.Value // elem.Elem()
+	dest []any         // 指向 rv 各字段的扫描目标
+	err  error
+}
+
+// newRowScanner 按结果集列名预先算好 列→字段 路由。
+// elemType 是行结构体类型；m 是它的元数据（字段路径可能经过嵌入结构体）。
+func newRowScanner(rows Rows, m *meta.ModelMeta, elemType reflect.Type) (*rowScanner, error) {
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, fmt.Errorf("fusion: read columns: %w", err)
 	}
-
-	// 为每个结果集列找到对应的字段索引（结构体内序号）。
-	fieldIdx := make([]int, len(cols))
-	for i, c := range cols {
-		fm := m.FieldByColumn(c)
+	s := &rowScanner{rows: rows, elem: reflect.New(elemType)}
+	s.rv = s.elem.Elem()
+	s.dest = make([]any, len(cols))
+	for i, name := range cols {
+		fm := m.FieldByColumn(name)
 		if fm == nil {
-			// 列名找不到对应字段：标记 -1，扫描时用丢弃占位符。
+			// 列名找不到对应字段：扫描时用丢弃占位符。
 			// SELECT * 多出一列很常见，不报错；发一次 Debug 帮助排查模型/schema 漂移。
-			logUnknownColumn(m, c)
-			fieldIdx[i] = -1
+			logUnknownColumn(m, name)
+			var discard any
+			s.dest[i] = &discard
 			continue
 		}
-		// 在结构体里找到该字段名对应的索引。
-		fieldIdx[i] = fieldIndexByName(m, fm.FieldName)
-	}
-
-	out := make([]T, 0, 8)
-	for rows.Next() {
-		var row T
-		rv := reflect.ValueOf(&row).Elem()
-
-		dest := make([]any, len(cols))
-		for i, idx := range fieldIdx {
-			if idx < 0 {
-				// 无对应字段：丢弃该列
-				var discard any
-				dest[i] = &discard
-				continue
-			}
-			fv := rv.Field(idx).Addr().Interface()
-			if sc, ok := fv.(scanner); ok {
-				dest[i] = sc
-			} else {
-				// 非 Col 字段（理论上全包装下不会出现），直接用字段地址
-				dest[i] = fv
-			}
+		fv := meta.FieldByPath(s.rv, fm.IndexPath)
+		if !fv.CanAddr() {
+			var discard any
+			s.dest[i] = &discard
+			continue
 		}
-		if err := rows.Scan(dest...); err != nil {
-			return out, fmt.Errorf("fusion: scan row: %w", err)
+		addr := fv.Addr().Interface()
+		if sc, ok := addr.(scanner); ok {
+			s.dest[i] = sc
+		} else {
+			// 非 Col 字段（投影结构体的普通字段，或实现了 Scanner 的自定义类型），直接用字段地址
+			s.dest[i] = addr
 		}
-		out = append(out, row)
 	}
-	if err := rows.Err(); err != nil {
-		return out, fmt.Errorf("fusion: iterate rows: %w", err)
+	return s, nil
+}
+
+// next 读下一行并扫描；返回 false 表示结束或出错（见 err）。
+func (s *rowScanner) next() bool {
+	if s.err != nil {
+		return false
 	}
-	return out, nil
+	if !s.rows.Next() {
+		if err := s.rows.Err(); err != nil {
+			s.err = fmt.Errorf("fusion: iterate rows: %w", err)
+		}
+		return false
+	}
+	// 行元素在行间复用：先清零，避免上一行的指针/切片值带入下一行。
+	s.rv.SetZero()
+	if err := s.rows.Scan(s.dest...); err != nil {
+		s.err = fmt.Errorf("fusion: scan row: %w", err)
+		return false
+	}
+	return true
+}
+
+// Cursor 逐行读取结果集并扫描进模型 T（流式：内存中只保留当前行）。
+// 用完必须 Close。
+type Cursor[T any] struct {
+	s     *rowScanner
+	isPtr bool
+}
+
+// NewCursor 创建流式游标。
+func NewCursor[T any](rows Rows, m *meta.ModelMeta) (*Cursor[T], error) {
+	var zero T
+	isPtr := reflect.TypeOf(zero) != m.Type
+	s, err := newRowScanner(rows, m, m.Type)
+	if err != nil {
+		return nil, err
+	}
+	return &Cursor[T]{s: s, isPtr: isPtr}, nil
+}
+
+// Next 读下一行；返回 false 表示结束或出错（用 Err 检查）。
+func (c *Cursor[T]) Next() bool { return c.s.next() }
+
+// Get 返回当前行的副本（Next 返回 true 后有效）。行元素在行间复用，
+// 不要保存 Get 之外来自游标内部的引用。
+func (c *Cursor[T]) Get() T {
+	if c.isPtr {
+		p := reflect.New(c.s.rv.Type())
+		p.Elem().Set(c.s.rv)
+		return p.Interface().(T)
+	}
+	return c.s.rv.Interface().(T)
+}
+
+// Err 返回迭代期间发生的错误（扫描失败/连接中断），nil 表示正常结束。
+func (c *Cursor[T]) Err() error { return c.s.err }
+
+// Close 释放结果集。非 io.Closer 的 Rows（如测试桩）返回 nil。
+func (c *Cursor[T]) Close() error {
+	if cl, ok := c.s.rows.(io.Closer); ok {
+		return cl.Close()
+	}
+	return nil
+}
+
+// All 把 rows 扫描进 []T，逐行扫描直至 Next 返回 false。
+// model 必须是已注册的模型类型（字段为 col.Col[T]）。
+//
+// 路由：rows 列名 → ModelMeta.byCol → 结构体字段 → *Col[T]（Scanner）。
+// 扫描中途出错时返回已成功扫描的行与错误。
+func All[T any](rows Rows, m *meta.ModelMeta) ([]T, error) {
+	c, err := NewCursor[T](rows, m)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]T, 0, 16)
+	for c.Next() {
+		out = append(out, c.Get())
+	}
+	return out, c.Err()
 }
 
 // AllRaw 是 All 的非泛型版，按 elemType 扫描进切片返回 any。
 // 供 query.AllInto 用（投影结构体 V 非模型 T，无法用泛型 All[V]）。
 func AllRaw(rows Rows, m *meta.ModelMeta, elemType reflect.Type) (any, error) {
-	cols, err := rows.Columns()
+	s, err := newRowScanner(rows, m, elemType)
 	if err != nil {
-		return nil, fmt.Errorf("fusion: read columns: %w", err)
+		return nil, err
 	}
-	fieldIdx := make([]int, len(cols))
-	for i, c := range cols {
-		fm := m.FieldByColumn(c)
-		if fm == nil {
-			logUnknownColumn(m, c)
-			fieldIdx[i] = -1
-			continue
-		}
-		fieldIdx[i] = fieldIndexByName(m, fm.FieldName)
+	out := reflect.MakeSlice(reflect.SliceOf(elemType), 0, 16)
+	for s.next() {
+		out = reflect.Append(out, s.rv)
 	}
-
-	out := reflect.MakeSlice(reflect.SliceOf(elemType), 0, 8)
-	for rows.Next() {
-		row := reflect.New(elemType).Elem()
-		dest := make([]any, len(cols))
-		for i, idx := range fieldIdx {
-			if idx < 0 {
-				var discard any
-				dest[i] = &discard
-				continue
-			}
-			fv := row.Field(idx).Addr().Interface()
-			if sc, ok := fv.(scanner); ok {
-				dest[i] = sc
-			} else {
-				dest[i] = fv
-			}
-		}
-		if err := rows.Scan(dest...); err != nil {
-			return out.Interface(), fmt.Errorf("fusion: scan row: %w", err)
-		}
-		out = reflect.Append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return out.Interface(), fmt.Errorf("fusion: iterate rows: %w", err)
-	}
-	return out.Interface(), nil
-}
-
-// fieldIndexByName 返回结构体字段名对应的索引，找不到返回 -1。
-func fieldIndexByName(m *meta.ModelMeta, name string) int {
-	for i := 0; i < m.Type.NumField(); i++ {
-		if m.Type.Field(i).Name == name {
-			return i
-		}
-	}
-	return -1
+	return out.Interface(), s.err
 }
 
 // logUnknownColumn 记录一次 Debug：结果集里的列在模型中找不到字段。
@@ -153,40 +182,18 @@ func logUnknownColumn(m *meta.ModelMeta, col string) {
 		"column", col, "model", m.Type.String(), "table", m.Table)
 }
 
-// One 扫描单行（调用方已确认 Next 返回 true）。用于 LIMIT 1 / Get 场景。
+// One 扫描单行：无行返回 sql.ErrNoRows。
 func One[T any](rows *sql.Rows, m *meta.ModelMeta) (T, error) {
 	var zero T
-	// 复用 All 的列路由逻辑，但只扫一行。
-	cols, err := rows.Columns()
+	c, err := NewCursor[T](rows, m)
 	if err != nil {
 		return zero, err
 	}
-	fieldIdx := make([]int, len(cols))
-	for i, c := range cols {
-		fm := m.FieldByColumn(c)
-		if fm == nil {
-			fieldIdx[i] = -1
-			continue
+	if !c.Next() {
+		if err := c.Err(); err != nil {
+			return zero, err
 		}
-		fieldIdx[i] = fieldIndexByName(m, fm.FieldName)
-	}
-	if !rows.Next() {
 		return zero, sql.ErrNoRows
 	}
-	var row T
-	rv := reflect.ValueOf(&row).Elem()
-	dest := make([]any, len(cols))
-	for i, idx := range fieldIdx {
-		if idx < 0 {
-			var discard any
-			dest[i] = &discard
-			continue
-		}
-		fv := rv.Field(idx).Addr().Interface()
-		dest[i] = fv
-	}
-	if err := rows.Scan(dest...); err != nil {
-		return zero, err
-	}
-	return row, nil
+	return c.Get(), nil
 }

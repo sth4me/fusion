@@ -1,11 +1,16 @@
 package col
 
 import (
+	"bytes"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,8 +22,6 @@ func setPtrNil[T any](zero T) T {
 	}
 	return zero
 }
-
-// assignReflect 把 SQL 源值 src 赋给 rv（可设值的反射 Value）。
 
 // assignReflect 把 SQL 源值 src 赋给 rv（可设值的反射 Value）。
 func assignReflect(rv reflect.Value, src any) error {
@@ -45,12 +48,22 @@ func assignReflect(rv reflect.Value, src any) error {
 	srcVal := reflect.ValueOf(src)
 	// 直接类型匹配
 	if srcVal.Type().AssignableTo(rv.Type()) {
+		if isByteSlice(rv) {
+			// 驱动交出的 []byte 只保证到下一次 Next 之前有效（go-sql-driver/pgx 都会复用读缓冲）。
+			// Scanner 自行保留它就必须克隆，否则大结果集里各行会互相串数据。
+			rv.SetBytes(bytes.Clone(srcVal.Bytes()))
+			return nil
+		}
 		rv.Set(srcVal)
 		return nil
 	}
-	// 尝试转换（数值类型兼容）
-	if srcVal.Type().ConvertibleTo(rv.Type()) {
-		rv.Set(srcVal.Convert(rv.Type()))
+	// 同类之间的安全转换（数值做范围检查、字节切片与字符串互转）。
+	// 不用 ConvertibleTo 兜底：它是有损的（int8 收 300 得 44、string 收 65 得 "A"、int 收 1.9 得 1），
+	// 与下面 parseNumeric/assignTime"失败不静默置零"的原则相悖。
+	if applied, err := convertSameClass(srcVal, rv); applied {
+		if err != nil {
+			return fmt.Errorf("fusion: cannot scan %T into %s: %w", src, rv.Type(), err)
+		}
 		return nil
 	}
 	// fallback：string / []byte → 数值类型（PG numeric/money 等列驱动默认返回 string）。
@@ -73,6 +86,119 @@ func assignReflect(rv reflect.Value, src any) error {
 	return fmt.Errorf("fusion: cannot scan %T into %s", src, rv.Type())
 }
 
+func isByteSlice(v reflect.Value) bool {
+	return v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8
+}
+
+func isSignedIntKind(k reflect.Kind) bool {
+	return k == reflect.Int || k == reflect.Int8 || k == reflect.Int16 || k == reflect.Int32 || k == reflect.Int64
+}
+
+func isUnsignedIntKind(k reflect.Kind) bool {
+	return k == reflect.Uint || k == reflect.Uint8 || k == reflect.Uint16 || k == reflect.Uint32 || k == reflect.Uint64 || k == reflect.Uintptr
+}
+
+func isFloatKind(k reflect.Kind) bool {
+	return k == reflect.Float32 || k == reflect.Float64
+}
+
+var errOverflow = errors.New("value overflows the target type")
+
+// convertSameClass 在"同一种值"的不同 Go 表示之间转换：整型↔整型（范围检查）、
+// 整型↔浮点（浮点→整型要求无小数部分且不溢出）、浮点↔浮点、字符串↔具名字符串、
+// []byte↔字符串、bool↔具名 bool、[]byte↔[]byte（克隆）。
+//
+// 返回 applied=false 表示这一对类型不归它管（调用方继续尝试其它 fallback）；
+// applied=true 时 err 为转换失败原因（溢出/非整数）。
+func convertSameClass(src, dst reflect.Value) (applied bool, err error) {
+	sk, dk := src.Kind(), dst.Kind()
+	if isByteSlice(src) && isByteSlice(dst) {
+		dst.SetBytes(bytes.Clone(src.Bytes()))
+		return true, nil
+	}
+	switch {
+	case isSignedIntKind(sk) || isUnsignedIntKind(sk):
+		switch {
+		case isSignedIntKind(dk):
+			var i int64
+			if isSignedIntKind(sk) {
+				i = src.Int()
+			} else {
+				u := src.Uint()
+				if u > math.MaxInt64 {
+					return true, errOverflow
+				}
+				i = int64(u)
+			}
+			if dst.OverflowInt(i) {
+				return true, errOverflow
+			}
+			dst.SetInt(i)
+			return true, nil
+		case isUnsignedIntKind(dk):
+			if isSignedIntKind(sk) && src.Int() < 0 {
+				return true, errOverflow
+			}
+			var u uint64
+			if isSignedIntKind(sk) {
+				u = uint64(src.Int())
+			} else {
+				u = src.Uint()
+			}
+			if dst.OverflowUint(u) {
+				return true, errOverflow
+			}
+			dst.SetUint(u)
+			return true, nil
+		case isFloatKind(dk):
+			if isSignedIntKind(sk) {
+				dst.SetFloat(float64(src.Int()))
+			} else {
+				dst.SetFloat(float64(src.Uint()))
+			}
+			return true, nil
+		}
+	case isFloatKind(sk):
+		switch {
+		case isFloatKind(dk):
+			dst.SetFloat(src.Float())
+			return true, nil
+		case isSignedIntKind(dk) || isUnsignedIntKind(dk):
+			f := src.Float()
+			if f != math.Trunc(f) || math.IsNaN(f) || math.IsInf(f, 0) {
+				return true, errors.New("value is not an integer")
+			}
+			if isSignedIntKind(dk) {
+				i := int64(f)
+				if float64(i) != f || dst.OverflowInt(i) {
+					return true, errOverflow
+				}
+				dst.SetInt(i)
+			} else {
+				u := uint64(f)
+				if float64(u) != f || dst.OverflowUint(u) {
+					return true, errOverflow
+				}
+				dst.SetUint(u)
+			}
+			return true, nil
+		}
+	case sk == reflect.String && dk == reflect.String:
+		dst.SetString(src.String())
+		return true, nil
+	case isByteSlice(src) && dk == reflect.String:
+		dst.SetString(string(src.Bytes()))
+		return true, nil
+	case sk == reflect.String && isByteSlice(dst):
+		dst.SetBytes([]byte(src.String()))
+		return true, nil
+	case sk == reflect.Bool && dk == reflect.Bool:
+		dst.SetBool(src.Bool())
+		return true, nil
+	}
+	return false, nil
+}
+
 // srcString 把 string / []byte 源值统一成 string；其它类型返回 false。
 func srcString(src any) (string, bool) {
 	switch x := src.(type) {
@@ -84,23 +210,32 @@ func srcString(src any) (string, bool) {
 	return "", false
 }
 
-// parseNumeric 按 rv.Kind() 用 strconv 解析数值字符串。
-// 整数目标遇到带小数的字符串会失败（ParseInt 不接受小数点）——这是有意的，不截断。
+// parseNumeric 按 rv.Kind() 解析数值字符串。
+// 整数目标：先按整数解析；失败时接受"值恰为整数"的 PG numeric 文本（如 SUM(numeric) 的
+// "123.00"、科学计数 "1e3"）。带小数部分的值（"1.9"）仍然失败——这是有意的，不截断。
 // 非数值 Kind 返回 false（交回原错误路径）。
 func parseNumeric(s string, rv reflect.Value) (reflect.Value, bool) {
 	switch rv.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n, err := strconv.ParseInt(s, 10, rv.Type().Bits())
-		if err != nil {
+		bits := rv.Type().Bits()
+		if n, err := strconv.ParseInt(s, 10, bits); err == nil {
+			return reflect.ValueOf(n).Convert(rv.Type()), true
+		}
+		n, ok := exactInt(s)
+		if !ok || n < -(int64(1)<<(bits-1)) || n > (int64(1)<<(bits-1))-1 {
 			return reflect.Value{}, false
 		}
 		return reflect.ValueOf(n).Convert(rv.Type()), true
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		n, err := strconv.ParseUint(s, 10, rv.Type().Bits())
-		if err != nil {
+		bits := rv.Type().Bits()
+		if n, err := strconv.ParseUint(s, 10, bits); err == nil {
+			return reflect.ValueOf(n).Convert(rv.Type()), true
+		}
+		n, ok := exactInt(s)
+		if !ok || n < 0 || (bits < 64 && n > (int64(1)<<bits)-1) {
 			return reflect.Value{}, false
 		}
-		return reflect.ValueOf(n).Convert(rv.Type()), true
+		return reflect.ValueOf(uint64(n)).Convert(rv.Type()), true
 	case reflect.Float32, reflect.Float64:
 		n, err := strconv.ParseFloat(s, rv.Type().Bits())
 		if err != nil {
@@ -109,6 +244,18 @@ func parseNumeric(s string, rv reflect.Value) (reflect.Value, bool) {
 		return reflect.ValueOf(n).Convert(rv.Type()), true
 	}
 	return reflect.Value{}, false
+}
+
+// exactInt 把"值恰为整数"的十进制/科学计数文本精确转成 int64（不走浮点，避免精度丢失）。
+func exactInt(s string) (int64, bool) {
+	if !strings.ContainsAny(s, ".eE") {
+		return 0, false
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return 0, false
+	}
+	return r.Num().Int64(), true
 }
 
 // toBytes 把 []byte / string 源值统一为 []byte；其它类型返回 false。
