@@ -2,12 +2,15 @@
 
 // 本文件验证 PostgreSQL 专属行为（默认 go test 不包含；需 go test -tags postgres）。
 //
-// 运行前提：本地或 CI 有可用的 PostgreSQL，并通过环境变量 TEST_PG_DSN 提供 DSN，如：
+// 运行前提：可用的 PostgreSQL。两种来源（见 docker_itest_test.go）：
 //
-//	TEST_PG_DSN="host=localhost port=5432 user=postgres password=secret dbname=test sslmode=disable" \
-//	  go test -tags postgres ./...
+//  1. 显式 DSN：TEST_PG_DSN="host=localhost port=5432 user=postgres password=secret dbname=test sslmode=disable"
 //
-// 未设 TEST_PG_DSN 时所有用例 t.Skip。
+//  2. 未设 DSN 时，自动启动一次性 Docker 容器（127.0.0.1 临时端口，不占 5432）
+//
+//     go test -tags postgres ./...
+//
+// 两者都没有时所有用例 t.Skip。
 //
 // 覆盖：$N 占位符、information_schema 内省（LoadSchema/Bind）、FOR UPDATE、
 // IS NOT DISTINCT FROM（EqDistinct）、RETURNING、JSONB。
@@ -16,7 +19,6 @@ package fusion_test
 import (
 	"context"
 	"database/sql"
-	"os"
 	"testing"
 	"time"
 
@@ -30,10 +32,8 @@ import (
 
 func pgDB(t *testing.T) (*sql.DB, func()) {
 	t.Helper()
-	dsn := os.Getenv("TEST_PG_DSN")
-	if dsn == "" {
-		t.Skip("set TEST_PG_DSN to run PostgreSQL integration tests")
-	}
+	// 显式 TEST_PG_DSN 优先；否则用一次性 Docker 容器（临时端口，见 docker_itest_test.go）。
+	dsn := itestDSN(t, itestPG)
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatalf("open pg: %v", err)
