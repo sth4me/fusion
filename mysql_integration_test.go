@@ -2,12 +2,15 @@
 
 // 本文件验证 MySQL/MariaDB 专属行为（默认 go test 不包含；需 go test -tags mysql）。
 //
-// 运行前提：本地或 CI 有可用的 MySQL，并通过环境变量 TEST_MYSQL_DSN 提供 DSN，如：
+// 运行前提：可用的 MySQL。两种来源（见 docker_itest_test.go）：
 //
-//	TEST_MYSQL_DSN="root:123456@tcp(localhost:3306)/fusion_test?parseTime=true&multiStatements=true" \
-//	  go test -tags mysql ./...
+//  1. 显式 DSN：TEST_MYSQL_DSN="root:123456@tcp(localhost:3306)/fusion_test?parseTime=true&multiStatements=true"
 //
-// 未设 TEST_MYSQL_DSN 时所有用例 t.Skip。
+//  2. 未设 DSN 时，自动启动一次性 Docker 容器（127.0.0.1 临时端口，不占 3306）
+//
+//     go test -tags mysql ./...
+//
+// 两者都没有时所有用例 t.Skip。
 // parseTime=true 必须开（否则驱动把 DATETIME 返回为 []byte，time 扫描出错）。
 //
 // 覆盖：? 占位符、information_schema 内省（LoadSchema/Bind）、RETURNING（8.0+）、
@@ -17,7 +20,6 @@ package fusion_test
 import (
 	"context"
 	"database/sql"
-	"os"
 	"testing"
 
 	"github.com/sth4me/fusion"
@@ -29,11 +31,8 @@ import (
 
 func mysqlDB(t *testing.T) (*sql.DB, func()) {
 	t.Helper()
-	dsn := os.Getenv("TEST_MYSQL_DSN")
-	if dsn == "" {
-		t.Skip("set TEST_MYSQL_DSN to run MySQL integration tests")
-	}
-	// 确保 parseTime 开（time 字段需要）；DSN 里没带则补上
+	// 显式 TEST_MYSQL_DSN 优先；否则用一次性 Docker 容器（临时端口，见 docker_itest_test.go）。
+	dsn := itestDSN(t, itestMySQL)
 	if _, err := drivrmysql.ParseDSN(dsn); err != nil {
 		t.Fatalf("invalid TEST_MYSQL_DSN: %v", err)
 	}
