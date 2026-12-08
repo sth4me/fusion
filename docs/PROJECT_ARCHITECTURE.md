@@ -126,15 +126,19 @@ yourapp/
 
 go-zero 的分层把"用什么数据库"留给 logic 层：
 - `svc.ServiceContext` 放一个 `*fusion.Engine`（或 per-tenant Engine）
-- logic 层写 `fusion.EFrom(engine, model.Users)`，go-zero 不关心
+- logic 层写 `engine.From(model.Users)`（Go 1.27 泛型方法），go-zero 不关心
 - go-zero 自带的 sqlx model 层**不用**，用 fusion 替代
 
-### 4.3 Go 1.26 限制（关键）
+### 4.3 Go 版本（关键）
 
-Go 1.26 **不支持泛型方法**（只有类型能有类型参数）。因此 Engine 的查询入口是
-**E 前缀顶层函数**（不是方法）：`fusion.EFrom(engine, t)` / `EInsert` / `EUpdate` /
-`EDelete` / `EDeleteByID` / `EDeleteByIDs` / `EInsertBatch` / `EUpsert` / `ERaw` / `ETx`。
-等 Go 1.27 release（2026.08 预期）支持泛型方法后，可平滑改为 `engine.From(t)`。
+项目基线是 **Go 1.27**（go.mod `go 1.27.0`）：具体类型可以有泛型方法，所以 Engine 的查询/写入入口是
+**方法**：`engine.From(t)` / `engine.Insert` / `engine.InsertBatch` / `engine.Upsert` / `engine.Update` /
+`engine.Delete` / `engine.DeleteByID` / `engine.DeleteByIDs` / `engine.Raw` / `engine.Exec` / `engine.Tx`。
+（Go 1.26 时期的 `fusion.EFrom/EInsert/ETx/…` 顶层函数已移除。）
+
+注意 interface 仍不能声明泛型方法：`Query[T]`、`Inserter[T]` 等 builder 是具体类型；单元测试里
+需要替换数据库时实现执行器接口 `fusion.DB`（三个 `*Context` 方法）即可，不必 mock builder。
+Engine 的 logger/慢阈值跟着它交给查询层的执行器走，`engine.From(...).All(ctx)` 直接传业务 ctx。
 
 ---
 
@@ -464,7 +468,7 @@ CREATE TABLE user_roles (
 // 仓储层根据 scope 自动追加过滤（业务层无感）
 func (r *OrderRepo) List(ctx context.Context) {
     ac := auth.FromCtx(ctx)
-    q := fusion.EFrom(r.engine, model.Orders)
+    q := r.engine.From(model.Orders)
     switch ac.EffectiveScope() {
     case ScopeStore:
         q = q.Where(model.Orders.Proto.StoreID.Eq(ac.StoreID))
@@ -632,17 +636,23 @@ fusion.From(model.Orders, db).Where(model.Orders.Proto.ID.Eq(id)).One(ctx)
 
 ```go
 engine := fusion.New(db, fusion.WithDialect(dialect.PostgresDialect))
-fusion.EFrom(engine, model.Orders).Where(...).All(ctx)
+engine.From(model.Orders).Where(...).All(ctx)      // 泛型方法（Go 1.27）
+engine.Insert(model.Orders, &po).Exec(ctx)
+engine.Tx(ctx, func(ctx context.Context) error { /* ... */ })   // 用 Engine 的默认隔离级别/重试
 ```
 
 ### 14.4 DML
 
 ```go
-fusion.Insert(model.Orders, db, &po).Exec(ctx)           // 单条
-fusion.InsertBatch(model.Orders, db, []*OrderPO{...}).Exec(ctx) // 批量
-fusion.Update(model.Orders, db, &po).Exec(ctx)            // 按 set 标志局部更新
-fusion.DeleteByID(model.Orders, db, id).Exec(ctx)         // 单列 PK
-fusion.DeleteByIDs(model.Orders, db, map[string]any{...}).Exec(ctx) // 复合 PK
+fusion.Insert(model.Orders, db, &po).Exec(ctx)           // 单条；.ReturnAll() 回填数据库默认值列
+fusion.InsertBatch(model.Orders, db, []*OrderPO{...}).Exec(ctx) // 批量：按“已 Set 的列集合”分组，多语句时自动包事务
+fusion.Update(model.Orders, db, &po).Exec(ctx)            // 按 set 标志局部更新；未设 Where 时按主键
+fusion.Update(model.Orders, db, &po).Where(...).SetExpr(col, expr).ExpectAffected(1).Exec(ctx) // 原子增减
+fusion.Delete(model.Orders, db).Where(...).Exec(ctx)      // 必须带条件（否则 ErrMissingWhereClause；全表用 .AllRows()）
+fusion.DeleteByID(model.Orders, db, id).Exec(ctx)         // 单列 PK（复合 PK 上调用会报错，不会只按首列删）
+fusion.DeleteByIDs(model.Orders, db, map[string]any{...}).Exec(ctx) // 复合 PK：必须给全全部主键列
+fusion.Upsert(model.Orders, db, &po).
+    OnConflictCols(model.Orders.Proto.ID).DoUpdate(model.Orders.Proto.Status).Exec(ctx) // 类型化 Upsert
 ```
 
 ### 14.5 事务（隔离级别 + 死锁重试）
@@ -684,7 +694,8 @@ fusion.AutoRegisterRelations(cat)           // 外键→自动 BelongsTo/HasMany
 ```go
 po.Status.Set("paid")     // 写 + 标记 dirty
 po.Status.Get()           // 读
-po.Status.Reset()         // 清除 dirty（配合 Update 的 AllFields）
+po.Status.Reset()         // 清除 dirty
+po.Status.MarkSet()       // 不改值、只标记 dirty（json.Unmarshal 解码出的模型默认是干净的）
 po.ID.IsSet()             // 是否被 Set 过
 ```
 
@@ -700,7 +711,7 @@ fusion.AddSensitiveColumn("password", "api_key")  // 日志中这些列的值替
 
 | 组件 | 版本 | 备注 |
 |---|---|---|
-| Go | 1.26（当前），1.27（2026.08 预期） | 1.27 支持泛型方法，Engine API 可从 E 前缀函数改为方法 |
+| Go | 1.27 | 支持泛型方法；Engine 的查询/写入入口是方法（`engine.From`、`engine.Insert`…） |
 | PostgreSQL | 17.x（当前），18/19（未来） | 生产目标。17 完全够用；18 原生 UUIDv7 生成（锦上添花） |
 | fusion | github.com/sth4me/fusion | 自研 ORM，已 PG/MySQL/SQLite 三库验证 |
 | go-zero | 最新稳定版 | 微服务框架（推荐） |
