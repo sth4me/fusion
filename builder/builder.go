@@ -22,7 +22,47 @@ type renderer struct {
 	phIdx      int               // 占位符计数器
 	args       []any             // 收集的参数
 	aliasMap   map[string]string // 表名→别名（如 users→u）
+	aliases    map[string]bool   // 本查询里声明的全部别名（主表 + 各连接表）
 	keepPrefix bool              // true=保留未知表前缀（子查询引用外层表用）
+}
+
+// newRenderer 为一条 SELECT 建立渲染器：解析主表别名与各连接表别名。
+//
+// 别名规则：
+//   - 显式别名照用（Query.As / Join 的 alias 参数）。
+//   - 有 JOIN 时，主表即使没起别名也用表名限定（FROM "users" ... 引用 "users"."id"）：
+//     否则列引用会去掉表前缀，与连接表的同名列形成歧义。
+//   - 连接表没起别名时同样用表名限定。
+//   - 所有别名进入 aliases：Table.As(alias) 产出的"别名视图"列以 alias 为限定名，
+//     渲染时据此保留（自连接场景）。
+func newRenderer(m *meta.ModelMeta, q SelectQuery, d dialect.Dialect, keepPrefix bool) *renderer {
+	r := &renderer{d: d, aliasMap: map[string]string{}, aliases: map[string]bool{}, keepPrefix: keepPrefix}
+	r.setAliases(m, q)
+	return r
+}
+
+// setAliases 按一条 SELECT 的主表/连接表声明重建别名映射（复合查询每条 arm 重设一次）。
+func (r *renderer) setAliases(m *meta.ModelMeta, q SelectQuery) {
+	mainAlias := q.Alias
+	if mainAlias == "" && len(q.Joins) > 0 {
+		mainAlias = m.Table
+	}
+	if mainAlias != "" {
+		r.aliasMap[m.Table] = mainAlias
+		r.aliases[mainAlias] = true
+	}
+	for _, j := range q.Joins {
+		a := j.Alias
+		if a == "" {
+			a = j.Table
+		}
+		// 自连接（连接的就是主表本身）：按表名引用的字段一律指主表，连接侧必须用
+		// Table.As(alias) 的别名视图引用。否则连接表的别名会反过来抢走主表的名字。
+		if j.Table != m.Table || mainAlias == "" {
+			r.aliasMap[j.Table] = a
+		}
+		r.aliases[a] = true
+	}
 }
 
 func (r *renderer) NextPlaceholder() string {
@@ -37,7 +77,9 @@ func (r *renderer) AddParam(v any) { r.args = append(r.args, v) }
 
 // QuoteCol 引用列引用。输入形如 "表名.列名" 或 "列名"。
 //   - 表名在 aliasMap 中：替换为别名（如 users.name → u.name）
-//   - 表名不在 aliasMap 中（单表场景）：去掉表前缀，只输出列名（避免 users.id 在单表 UPDATE 报错）
+//   - 限定名是本查询声明的别名（Table.As 视图的列）：按别名输出（如 m.id → "m"."id"）
+//   - keepPrefix（子查询）：保留表前缀（引用外层表）
+//   - 其它（单表场景）：去掉表前缀，只输出列名（避免 users.id 在单表 UPDATE 报错）
 func (r *renderer) QuoteCol(tableCol string) string {
 	if i := strings.IndexByte(tableCol, '.'); i >= 0 {
 		left := tableCol[:i]
@@ -45,15 +87,24 @@ func (r *renderer) QuoteCol(tableCol string) string {
 		if alias, ok := r.aliasMap[left]; ok {
 			return r.d.QuoteIdent(alias) + "." + r.d.QuoteIdent(col)
 		}
-		// 表名无别名映射
-		if r.keepPrefix {
-			// 子查询场景：保留表前缀（引用外层表）
+		if r.keepPrefix || r.aliases[left] {
 			return r.d.QuoteIdent(left) + "." + r.d.QuoteIdent(col)
 		}
 		// 单表场景：去前缀只输出列名
 		return r.d.QuoteIdent(col)
 	}
 	return r.d.QuoteIdent(tableCol)
+}
+
+// SoftDeleteFilter 返回软删除模型的自动过滤条件（deleted_at IS NULL）。
+// 非软删除模型返回零值 Expr（IsZero 为 true）。查询、更新、预加载统一用它，
+// 保证"软删除的行对任何读取/写入路径都不可见"。
+func SoftDeleteFilter(m *meta.ModelMeta) expr.Expr {
+	sd := m.SoftDeleteColumn()
+	if sd == "" {
+		return expr.Expr{}
+	}
+	return expr.LeafRaw(m.Table+"."+sd, "IS NULL")
 }
 
 // ExcludedRef 实现 expr.Renderer，委托给方言渲染 UPSERT 候选值引用。
@@ -118,33 +169,15 @@ type CTESpec struct {
 // BuildSubquerySQL 生成子查询 SQL（keepPrefix=true，保留外层表引用）。
 // 供 EXISTS/IN 子查询用。
 func BuildSubquerySQL(m *meta.ModelMeta, q SelectQuery, d dialect.Dialect) (string, []any) {
-	aliasMap := map[string]string{}
-	if q.Alias != "" {
-		aliasMap[m.Table] = q.Alias
-	}
-	for _, j := range q.Joins {
-		if j.Alias != "" {
-			aliasMap[j.Table] = j.Alias
-		}
-	}
-	r := &renderer{d: d, aliasMap: aliasMap, keepPrefix: true}
+	r := newRenderer(m, q, d, true)
 	return buildSelectBody(r, m, q, d), r.args
 }
 
 // BuildSELECT 生成 SELECT 语句的 (SQL, args)。
 // m 提供列名列表（仅当 SelectCols 为空时用于整表投影）；d 提供方言。
-// q.Alias 主表别名 + q.Joins 各连接表别名 → 构造 表名→别名 映射供 renderer 替换。
+// 别名解析见 newRenderer：有 JOIN 时未起别名的主表/连接表一律用表名限定列引用。
 func BuildSELECT(m *meta.ModelMeta, q SelectQuery, d dialect.Dialect) (string, []any) {
-	aliasMap := map[string]string{}
-	if q.Alias != "" {
-		aliasMap[m.Table] = q.Alias
-	}
-	for _, j := range q.Joins {
-		if j.Alias != "" {
-			aliasMap[j.Table] = j.Alias
-		}
-	}
-	r := &renderer{d: d, aliasMap: aliasMap}
+	r := newRenderer(m, q, d, false)
 	return buildSelectBody(r, m, q, d), r.args
 }
 
@@ -284,11 +317,20 @@ func renderCTEs(r *renderer, ctes []CTESpec) string {
 	return prefix + strings.Join(parts, ", ")
 }
 
-// rewritePlaceholdersInto 把 SQL 中的占位符（? 或 $N）按出现顺序重写为 renderer 的编号，
-// 并把对应 args 依次 AddParam。返回重写后的 SQL。
+// rewritePlaceholdersInto 把 CTE 体的占位符重写为 renderer 的编号，并把对应参数依次 AddParam。
+// 返回重写后的 SQL。
+//
+// 两种占位符风格按 SQL 文本自动识别（跳过字符串字面量与注释）：
+//   - 顺序风格（?）：每个 ? 依出现顺序消费一个实参。
+//   - 位置风格（$N，PostgreSQL）：第 N 个占位符对应第 N 个实参，同一个 $1 可以出现多次。
+//     按出现顺序去消费实参会把第二次出现的 $1 错配给第 2 个实参，所以这里按位置映射，
+//     同一位置的多次出现共用同一个新编号。一旦识别为位置风格，文本里的 ? 不再当作占位符
+//     （在 PostgreSQL 里它是 jsonb 的"键是否存在"运算符）。
 func rewritePlaceholdersInto(r *renderer, sqlStr string, args []any) string {
 	var out strings.Builder
 	out.Grow(len(sqlStr))
+	posix := hasPositionalPlaceholder(sqlStr)
+	seen := map[int]string{} // 旧位置 N → 新占位符
 	argIdx := 0
 	i := 0
 	for i < len(sqlStr) {
@@ -299,7 +341,7 @@ func rewritePlaceholdersInto(r *renderer, sqlStr string, args []any) string {
 			continue
 		}
 		ch := sqlStr[i]
-		if ch == '?' {
+		if ch == '?' && !posix {
 			if argIdx < len(args) {
 				r.AddParam(args[argIdx])
 				argIdx++
@@ -309,16 +351,20 @@ func rewritePlaceholdersInto(r *renderer, sqlStr string, args []any) string {
 			continue
 		}
 		if ch == '$' && i+1 < len(sqlStr) && sqlStr[i+1] >= '1' && sqlStr[i+1] <= '9' {
-			// $N 形式：跳过数字，用 renderer 编号替换
 			j := i + 1
 			for j < len(sqlStr) && sqlStr[j] >= '0' && sqlStr[j] <= '9' {
 				j++
 			}
-			if argIdx < len(args) {
-				r.AddParam(args[argIdx])
-				argIdx++
+			ph, ok := seen[idxOf(sqlStr[i+1:j])]
+			if !ok {
+				n := idxOf(sqlStr[i+1 : j])
+				if n >= 1 && n <= len(args) {
+					r.AddParam(args[n-1])
+				}
+				ph = r.NextPlaceholder()
+				seen[n] = ph
 			}
-			out.WriteString(r.NextPlaceholder())
+			out.WriteString(ph)
 			i = j
 			continue
 		}
@@ -326,4 +372,30 @@ func rewritePlaceholdersInto(r *renderer, sqlStr string, args []any) string {
 		i++
 	}
 	return out.String()
+}
+
+// hasPositionalPlaceholder 报告 SQL 代码部分（不含字面量/注释）是否出现 $N 风格占位符。
+func hasPositionalPlaceholder(sqlStr string) bool {
+	for i := 0; i < len(sqlStr); {
+		if next := expr.SkipNonCode(sqlStr, i); next > i {
+			i = next
+			continue
+		}
+		if sqlStr[i] == '$' && i+1 < len(sqlStr) && sqlStr[i+1] >= '1' && sqlStr[i+1] <= '9' {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+func idxOf(digits string) int {
+	n := 0
+	for i := 0; i < len(digits); i++ {
+		n = n*10 + int(digits[i]-'0')
+		if n > 1<<30 {
+			return 1 << 30
+		}
+	}
+	return n
 }
