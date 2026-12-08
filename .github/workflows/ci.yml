@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+    # 每个 v* tag 都跑一遍完整套件：Go 模块按 tag 取版本，tag 对应的提交必须是测过的
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -15,7 +17,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version: "1.27"
           cache: true
       - name: Go vet
         run: go vet ./...
@@ -30,7 +32,7 @@ jobs:
           name: coverage-sqlite
           path: coverage.out
 
-  # PostgreSQL 集成测试（build tag postgres）
+  # PostgreSQL 实库测试（build tag postgres）：集成用例 + 实库回归用例
   test-postgres:
     name: Test (PostgreSQL)
     runs-on: ubuntu-latest
@@ -50,19 +52,21 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
+      # 显式 DSN：直接用 service 容器。本机不设这个变量时，测试进程会在 Docker 里
+      # 按需启动一次性容器（回环临时端口，用完即删），见 README「测试」。
       TEST_PG_DSN: "host=localhost port=5432 user=fusion password=fusion dbname=fusion_test sslmode=disable"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version: "1.27"
           cache: true
       - name: Vet (postgres tag)
         run: go vet -tags postgres ./...
       - name: Test
-        run: go test -tags postgres -v -timeout 120s -run "TestPG_" .
+        run: go test -tags postgres -v -timeout 300s -run "TestPG_|TestRealPG_" .
 
-  # MySQL 集成测试（build tag mysql）
+  # MySQL 实库测试（build tag mysql）：集成用例 + 实库回归用例
   test-mysql:
     name: Test (MySQL)
     runs-on: ubuntu-latest
@@ -86,9 +90,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version: "1.27"
           cache: true
       - name: Vet (mysql tag)
         run: go vet -tags mysql ./...
       - name: Test
-        run: go test -tags mysql -v -timeout 120s -run "TestMySQL_" .
+        run: go test -tags mysql -v -timeout 300s -run "TestMySQL_|TestRealMySQL_" .

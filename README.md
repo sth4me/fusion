@@ -4,25 +4,36 @@
 
 ## 特性
 
-- **全字段包装**：模型字段用 `orm.Col[T]`，编译期类型安全 + 重命名安全，零字符串列名；支持**复合主键**（多 `db:"pk"`）
+- **全字段包装**：模型字段用 `col.Col[T]`，编译期类型安全 + 重命名安全，零字符串列名；支持**复合主键**（多 `db:"pk"`）
+  和**嵌入结构体**（mixin：`ID`/`CreatedAt` 放在 `Base` 里按值嵌入）
 - **关联**：belongs_to / has_one / has_many / many_to_many，Preload IN 批量预加载（避免 N+1），
-  支持**点号嵌套**（`Preload("Posts.Comments")`）
+  支持**点号嵌套**（`Preload("Posts.Comments")`，每层一次查询），或用回调声明（`PreloadRel`，写错字段名编译期报错）
+- **写入护栏**：不带条件的 DELETE 被拦截；按主键写入前校验主键；事务只对属于同一个库的语句生效；
+  配置错误（拼错的列名、未注册的关联、Valuer 报错）在发 SQL 之前返回 error，不静默置零
+- **类型化 Upsert / 原子增减**：`OnConflictCols(...).DoUpdate(...)`、`SetExpr(col, expr)`、`ReturnAll()`
 - **反向迁移**：读数据库 schema 构建运行时元数据（`LoadSchema`），**Bind 校验模型漂移**，
   **从外键自动注册关联**（手动优先，无外键也能用）
 - **Engine**：多库场景用 `fusion.New(db, opts...)` 创建独立 Engine（各自方言/logger/事务选项，互不干扰）；
-  单库用全局 API（默认 Engine 语法糖）一样方便
-- **灵活 JOIN**：类型安全 ON（`EqCol` 跨表）+ 投影结构体
-- **GROUP BY / 聚合 / HAVING / DISTINCT**：Count/Sum/Avg/Min/Max + 聚合排序
-- **UNION / INTERSECT / EXCEPT**：集合复合查询，尾部 ORDER/LIMIT 作用于整体
-- **CTE（WITH）**：含**递归**（树形/层级查询），CTE 体参数并入外层
-- **窗口函数**：`RowNumber/Rank/DenseRank/Lag/Lead` + `Over(partition, order)`（排名/累计/滑动窗口）
+  单库用全局 API 一样方便
+- **灵活 JOIN**：类型安全 ON（`EqCol` 跨表）+ 投影结构体（不必 Register）
+- **GROUP BY / 聚合 / HAVING / DISTINCT / 窗口函数 / CTE / UNION**：Count/Sum/Avg/Min/Max、
+  `RowNumber/Rank/DenseRank/Lag/Lead` + `Over`、递归 CTE、集合复合查询
 - **子查询**：EXISTS / NOT EXISTS / IN 子查询，自动 build，参数并入外层
 - **事务**：savepoint 透明嵌套（部分回滚）+ reuse 模式；**隔离级别透传** + **死锁自动重试**
-- **DML**：Insert（单条/批量）/ Update（局部更新 set 标志，`Col.Reset()` 撤销 dirty）/ Delete / Upsert
-- **多方言**：PostgreSQL / MySQL / SQLite，方言差异自动抹平
+- **流式读取**：`Iterate` 逐行处理大结果集，内存中只保留当前行
+- **多方言**：PostgreSQL / MySQL / SQLite，方言差异自动抹平；实库回归见下文「测试」
 - **日志**：基于 `log/slog`，可桥接 zap/zerolog；QueryHook 拦截 SQL；**敏感字段自动脱敏**（password/token 等列的值在日志中替换为 `***`）
-- **JSON 字段**：`orm.Json[T]` 包装（jsonb / JSON）
-- **Raw 兜底**：`orm.Raw[T]` 原始 SQL 复用扫描器
+- **JSON 字段**：`col.Json[T]` 包装（jsonb / JSON）
+- **Raw 兜底**：`fusion.Raw[T]` / `fusion.Exec` / `fusion.ExecReturning[T]` 原始 SQL，复用扫描器
+
+## 安装
+
+```bash
+go get github.com/sth4me/fusion@latest
+```
+
+版本按 Go 模块的语义化版本打 tag（从 `v0.1.0` 起），变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+需要锁定版本时把 `@latest` 换成具体的 tag（如 `@v0.1.0`）。
 
 ## 快速开始
 
@@ -31,18 +42,24 @@ package main
 
 import (
     "context"
-    "database/sql"
     "fmt"
     "log/slog"
+    "os"
+    "time"
 
-    "fusion"
-    "fusion/col"
-    "fusion/dialect"
+    "github.com/sth4me/fusion"
+    "github.com/sth4me/fusion/col"
+    "github.com/sth4me/fusion/dialect"
     _ "modernc.org/sqlite"
 )
 
+type Base struct {
+    ID        col.Col[int64]      // 声明在嵌入结构体里：展开为普通列 id
+    CreatedAt col.Col[time.Time]
+}
+
 type User struct {
-    ID    col.Col[int64]
+    Base
     Name  col.Col[string]
     Age   col.Col[int]
     Email col.Col[*string]  // 可空字段，nil = NULL
@@ -52,7 +69,7 @@ func main() {
     db, wrapped, err := fusion.Open("sqlite", ":memory:", dialect.SQLiteDialect)
     if err != nil { panic(err) }
     defer db.Close()
-    db.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER, email TEXT)`)
+    db.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, created_at TIMESTAMP, name TEXT, age INTEGER, email TEXT)`)
 
     // 看所有 SQL（开发期）
     fusion.SetLogger(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -60,24 +77,24 @@ func main() {
     // 注册模型
     Users := fusion.Register[User]("users")
 
-    // 插入
+    // 插入：只写 Set 过的字段；自增主键回填
     u := &User{}
     u.Name.Set("alice")
     u.Age.Set(30)
     fusion.Insert(Users, wrapped, u).Exec(context.Background())
-    fmt.Println("inserted ID:", u.ID.Get())  // 自增 ID 已回填
+    fmt.Println("inserted ID:", u.ID.Get())
 
     // 类型安全查询
     users, _ := fusion.From(Users, wrapped).
-        Where(Users.Proto.Age.Gt(18).And(Users.Proto.Name.Like("a%"))).
+        Where(Users.Proto.Age.Gt(18)).
+        Where(Users.Proto.Name.Like("a%")).   // 多次 Where 按 AND 叠加
         OrderBy(Users.Proto.Age.Desc()).
         Limit(10).
         All(context.Background())
 
-    // 局部更新（只改 Set 过的字段）
+    // 局部更新（只改 Set 过的字段；未设 Where 时按主键）
     users[0].Age.Set(31)
-    fusion.Update(Users, wrapped, &users[0]).Exec(context.Background())
-    // 无 Where 时自动按主键更新
+    err = fusion.Update(Users, wrapped, &users[0]).ExpectAffected(1).Exec(context.Background())
 
     fmt.Println(users[0].Name.Get(), users[0].Age.Get())  // 显式 Get
 }
@@ -85,7 +102,7 @@ func main() {
 
 ## 推荐项目结构
 
-真实项目里，模型类型和它的 `*Table` 变量建议放专门的 `model` 包，`main` 只负责连接和调用注册。
+真实项目里，模型类型和它的 `*meta.Table` 变量建议放专门的 `model` 包，`main` 只负责连接和调用注册。
 这样业务层（service/handler）通过 `import model` 拿到全局 Table 变量，依赖单向、无循环。
 完整示例见 `examples/crud`。
 
@@ -93,7 +110,7 @@ func main() {
 yourapp/
 ├── model/
 │   ├── user.go        // type User struct { ... }
-│   └── registry.go    // var Users *Table + func RegisterAll()
+│   └── registry.go    // var Users *meta.Table[User] + func RegisterAll()
 ├── service/
 │   └── user_service.go// import model; fusion.From(model.Users, db)
 └── main.go            // model.RegisterAll() 启动时调一次
@@ -103,11 +120,14 @@ yourapp/
 // model/registry.go
 package model
 
-import "github.com/sth4me/fusion"
+import (
+    "github.com/sth4me/fusion"
+    "github.com/sth4me/fusion/meta"
+)
 
 var (
-    Users *fusion.Table  // 实际类型 *meta.Table[User]；初始 nil，RegisterAll 后赋值
-    Posts *fusion.Table
+    Users *meta.Table[User]
+    Posts *meta.Table[Post]
 )
 
 // RegisterAll 注册所有模型与关联，main 启动时调用一次。
@@ -116,7 +136,7 @@ var (
 func RegisterAll() {
     Users = fusion.Register[User]("users")
     Posts = fusion.Register[Post]("posts")
-    // 关联注册在此：fusion.HasMany(...)。注意先 Register 类型，再注册关联。
+    // 关联注册在此：fusion.HasMany(...)。
 }
 ```
 
@@ -124,9 +144,15 @@ func RegisterAll() {
 // service/user_service.go
 package service
 
-import "yourapp/model"
+import (
+    "context"
 
-func GetUser(ctx context.Context, id int64) (*model.User, error) {
+    "github.com/sth4me/fusion"
+
+    "yourapp/model"
+)
+
+func GetUser(ctx context.Context, db fusion.DB, id int64) (*model.User, error) {
     return fusion.From(model.Users, db).Where(model.Users.Proto.ID.Eq(id)).One(ctx)
 }
 ```
@@ -134,24 +160,79 @@ func GetUser(ctx context.Context, id int64) (*model.User, error) {
 ```go
 // main.go
 func main() {
-    db, _ := fusion.Open("sqlite", ":memory:", dialect.SQLiteDialect)
+    db, wrapped, _ := fusion.Open("sqlite", ":memory:", dialect.SQLiteDialect)
     model.RegisterAll()  // 全局 Table 变量就绪
-    // ... 业务层用 model.Users 查询
+    // ... 业务层用 model.Users 查询；db 可直接传 *sql.DB，也可传 wrapped
 }
 ```
 
 依赖方向单向：`service → model → fusion`，`model` 是叶子节点，任何上层 import 它拿 Table 变量，不会循环。
 
+## 写入
+
+```go
+// Insert：只插 Set 过的列，自增主键回填进对象
+u := &User{}
+u.Name.Set("alice")
+fusion.Insert(Users, db, u).Exec(ctx)
+
+// ReturnAll：让数据库默认值/触发器维护的列也回填（PG/SQLite 走 RETURNING 全列，MySQL 按主键回读）
+// 回填只写值，不改变 set 标志。MySQL 上未提供自增主键的 Upsert 也可以用（主键由语句带回，见下）
+fusion.Insert(Users, db, u).ReturnAll().Exec(ctx)
+
+// InsertBatch：各行按“已 Set 的列集合”分组，每组一条多行 INSERT；没 Set 的列由数据库默认值填充。
+// 需要多条语句时整体在一个事务里，不会只成功一半。
+fusion.InsertBatch(Users, db, []*User{u1, u2, u3}).Exec(ctx)
+
+// Update：只更新 Set 过的字段；未设 Where 时按主键更新（主键为零值/NULL 直接报错，不会静默影响 0 行）
+u.Age.Set(31)
+fusion.Update(Users, db, u).ExpectAffected(1).Exec(ctx)
+fusion.Update(Users, db, u).Where(Users.Proto.Age.Lt(18)).AllFields().Exec(ctx) // 全字段写回
+
+// SetExpr：原子增减，不能在应用层先读后写
+fusion.Update(Stocks, db, &s).
+    Where(Stocks.Proto.Sku.Eq("a")).Where(Stocks.Proto.Qty.Gte(5)).
+    SetExpr(Stocks.Proto.Qty, expr.Sub(expr.OwnCol(Stocks.Proto.Qty), expr.Literal(5))).
+    ExpectAffected(1).Exec(ctx)   // 库存不足 → 影响 0 行 → 返回 fusion.ErrExpectAffectedMismatch
+
+// Delete：必须带条件
+fusion.Delete(Users, db).Where(Users.Proto.ID.Eq(7)).Exec(ctx)
+fusion.Delete(Users, db).Where(...).Unscoped().Exec(ctx)     // 软删除模型：物理删除
+fusion.Delete(Users, db).AllRows().Exec(ctx)                 // 确实要清空整表：显式声明
+fusion.DeleteByID(Users, db, 7).Exec(ctx)                    // 单列主键
+fusion.DeleteByIDs(UserRoles, db, map[string]any{"user_id": 1, "role_id": 2}).Exec(ctx) // 复合主键：必须给全
+
+// Upsert：冲突目标与更新列都用字段描述符，不用手写列名
+fusion.Upsert(Users, db, u).
+    OnConflictCols(Users.Proto.Email).          // 冲突目标
+    DoUpdate(Users.Proto.Name, Users.Proto.Age).Exec(ctx)   // 冲突时覆盖
+
+// 冲突时累加 / 冲突即忽略
+fusion.Insert(Stocks, db, &s).
+    OnConflictCols(Stocks.Proto.Sku).
+    DoUpdateSet(builder.SetExprOf(Stocks.Proto.Qty,
+        expr.Add(expr.OwnCol(Stocks.Proto.Qty), expr.ExcludedCol(Stocks.Proto.Qty)))).
+    Exec(ctx)
+fusion.Insert(Roles, db, &r).OnConflictCols(Roles.Proto.Code).DoNothing().Exec(ctx) // MySQL 不支持，返回 error
+```
+
+`ExecRows(ctx) (int64, error)` 在 `Exec` 的基础上返回受影响行数（`DO NOTHING` 时被跳过的行不计入）。
+
+没提供自增主键的 Upsert 执行后，对象上的主键是这一行的真实主键——无论这次是插入新行还是更新了已有行，
+三种库都一样。MySQL 靠的是语句里的 `` `id` = LAST_INSERT_ID(`id`) ``（只对整型自增主键追加，主键的值不变），
+所以不受 DSN 里 `clientFoundRows` 开关的影响。MySQL 的 `ExecRows` 对 Upsert 返回的是数据库口径的受影响行数
+（新插入 1、更新了已有行 2、值未变化 0；开了 `clientFoundRows` 时值未变化计 1），不等于行数。
+
 ## 关联
 
 ```go
 type Post struct {
-    ID   col.Col[int64]
-    UID  col.Col[int64]
+    ID    col.Col[int64]
+    UID   col.Col[int64]
     Title col.Col[string]
 }
 
-// 注册关联（回调式取字段，类型安全零字符串）
+// 注册关联（回调式取字段，类型安全零字符串；字段可以声明在嵌入结构体里）
 var Posts = fusion.Register[Post]("posts")
 fusion.HasMany(
     func(u *User) any { return &u.Posts },
@@ -159,14 +240,21 @@ fusion.HasMany(
     func(u *User) any { return &u.ID },
 )
 
-// Preload（默认不查关联，显式才查）；支持点号嵌套（每段 IN 批量）
-users, _ := fusion.From(Users, wrapped).
+// Preload（默认不查关联，显式才查）；支持点号嵌套，每一层一次 IN 批量（查询次数 = 路径长度 + 1）
+users, _ := fusion.From(Users, db).
     Preload("Posts").               // 单层
     Preload("Posts.Comments").      // 嵌套：User→Posts→Comments
     Where(Users.Proto.ID.Eq(1)).
-    All(context.Background())
-posts, _ := users[0].Posts.All()  // 未 Preload 返回 ErrNotLoaded
+    All(ctx)
+posts, _ := users[0].Posts.All()   // 未 Preload 返回 ErrNotLoaded
+
+// 不想写关联名字符串：用回调声明，写错字段名编译期就报错
+fusion.From(Users, db).
+    PreloadRel(func(u *User) any { return &u.Posts }, func(p *Post) any { return &p.Comments }).
+    All(ctx)
 ```
+
+关联表是软删除模型时，预加载自动过滤已删除的行（与直接查询的可见性一致）；外键为 NULL 的父元素得到“已加载、无数据”。
 
 ## 灵活 JOIN + 聚合
 
@@ -174,46 +262,55 @@ posts, _ := users[0].Posts.All()  // 未 Preload 返回 ErrNotLoaded
 type Dept struct { ID col.Col[int64]; Name col.Col[string] }
 var Depts = fusion.Register[Dept]("depts")
 
+// 投影结构体不必 Register；普通 Go 字段和 col.Col 都能接收
 type UserDeptView struct {
     UserName string  `db:"user_name"`
     DeptName *string `db:"dept_name"`  // LEFT JOIN 可能 NULL
 }
-fusion.Register[UserDeptView]("")
 
-// 类型安全 JOIN
+// 类型安全 JOIN（有 JOIN 时主表的列自动用表名限定，避免与连接表同名列歧义）
 var view []UserDeptView
-fusion.From(Users, wrapped).As("u").
+fusion.From(Users, db).As("u").
     Join(fusion.InnerJoin, Depts, "d", Users.Proto.DeptID.EqCol(Depts.Proto.ID)).
     Select(Users.Proto.Name.As("user_name"), Depts.Proto.Name.As("dept_name")).
-    AllInto(context.Background(), &view)
+    AllInto(ctx, &view)
 
-// GROUP BY + 聚合
+// GROUP BY + 聚合（Having 多次调用按 AND 叠加）
 type DeptStat struct { DeptID int64 `db:"dept_id"`; Cnt int64 `db:"cnt"` }
-fusion.Register[DeptStat]("")
 var stats []DeptStat
-fusion.From(Users, wrapped).As("u").
+fusion.From(Users, db).
     Select(Users.Proto.DeptID.As("dept_id"), fusion.Count[int64]().As("cnt")).
     GroupBy(Users.Proto.DeptID.GroupBy()).
     Having(col.CountGt(1)).
-    AllInto(context.Background(), &stats)
+    AllInto(ctx, &stats)
+
+// Count 的语义：普通查询返回行数；带 GROUP BY / DISTINCT 时返回组数 / 去重后的行数
+groups, _ := fusion.From(Users, db).GroupBy(Users.Proto.DeptID.GroupBy()).Count(ctx)
 ```
 
 ## 子查询
 
 ```go
 // 查有文章的用户（EXISTS 相关子查询，自动 build，零字符串）
-subQ := fusion.From(Posts, wrapped).Where(Posts.Proto.UID.EqCol(Users.Proto.ID))
-users, _ := fusion.From(Users, wrapped).
+subQ := fusion.From(Posts, db).Where(Posts.Proto.UID.EqCol(Users.Proto.ID))
+users, _ := fusion.From(Users, db).
     Where(fusion.Exists(subQ)).
-    All(context.Background())
+    All(ctx)
 ```
 
 ## 事务
 
 ```go
-fusion.Tx(context.Background(), db, func(ctx context.Context) error {
-    // 在此 ctx 内的所有操作自动走同一事务
-    fusion.Insert(Users, wrapped, &u).Exec(ctx)
+u := &User{}
+u.Name.Set("in-tx")
+s := &Stock{}
+s.Sku.Set("a")
+fusion.Tx(ctx, db, func(ctx context.Context) error {
+    // 传裸 *sql.DB 或 fusion.Open/WrapDB 的句柄都可以：用回调给的 ctx 就走同一个事务
+    fusion.Insert(Users, db, u).Exec(ctx)
+    fusion.Update(Stocks, db, s).
+        Where(Stocks.Proto.Sku.Eq("a")).
+        SetExpr(Stocks.Proto.Qty, expr.Sub(expr.OwnCol(Stocks.Proto.Qty), expr.Literal(1))).Exec(ctx)
     if err := doSomething(); err != nil {
         return err  // 返回 error 自动回滚
     }
@@ -222,14 +319,18 @@ fusion.Tx(context.Background(), db, func(ctx context.Context) error {
 // 嵌套事务用 savepoint（默认），支持部分回滚
 ```
 
+ctx 里带着 A 库的事务却用 B 库执行时，语句不会被发到 A 的事务连接上，而是返回
+`fusion.ErrTxCrossDatabase`。需要在同一事务连接上执行 fusion 没有覆盖的原生语句（如 PostgreSQL 的
+`SET LOCAL app.store_id = $1`）时，用 `fusion.TxRunner(ctx)` 拿到当前事务（事务外为 nil）。
+
 隔离级别与死锁重试（函数式选项，仅顶层事务生效）：
 
 ```go
 fusion.TxWith(ctx, db,
     func(ctx context.Context) error { /* ... */ },
-    fusion.WithIsolation(sql.LevelSerializable),                                   // 隔离级别
-    fusion.WithReadOnly(),                                                          // 只读
-    fusion.WithRetry(3, 5*time.Millisecond, 100*time.Millisecond),                 // 死锁指数退避重试
+    fusion.WithIsolation(sql.LevelSerializable),                   // 隔离级别
+    fusion.WithReadOnly(),                                         // 只读
+    fusion.WithRetry(3, 5*time.Millisecond, 100*time.Millisecond), // 死锁指数退避重试
 )
 // 重试仅针对可重试错误（PG 40P01/40001、MySQL 1213/1205 等）；fn 必须幂等。
 ```
@@ -239,25 +340,42 @@ fusion.TxWith(ctx, db,
 单库用全局 API（最易用）；多库用 `fusion.New` 创建独立 Engine，各自方言/logger/事务选项互不干扰：
 
 ```go
-// 多库：PG 主库 + SQLite 缓存库
 pgEngine := fusion.New(pgDB, fusion.WithDialect(dialect.PostgresDialect))
 cacheEngine := fusion.New(cacheDB, fusion.WithDialect(dialect.SQLiteDialect))
 
-// 各自查询（Go 1.26 不支持泛型方法，故 Engine 入口为 E 前缀顶层函数）
-pgEngine // → fusion.EFrom(pgEngine, Users).Where(...).All(ctx)
-cacheEngine // → fusion.EFrom(cacheEngine, CacheItems).Where(...).All(ctx)
+// 各自查询（Go 1.27 泛型方法）
+pgEngine.From(Users).Where(...).All(ctx)
+cacheEngine.Insert(CacheItems, &item).Exec(ctx)
 
-// 各自 logger / 慢阈值 / 事务默认
+// 各自 logger / 慢阈值 / 事务默认；日志配置跟着 Engine 走，不需要再包一层 ctx
 auditEngine := fusion.New(db,
     fusion.WithDialect(dialect.PostgresDialect),
     fusion.WithLogger(auditLogger),
     fusion.WithSlowThreshold(500*time.Millisecond),
     fusion.WithTxIsolation(sql.LevelSerializable),
 )
-// 事务：fusion.ETx(auditEngine, ctx, func(ctx) error { ... })
-// per-Engine logger：查询时传 engine.Ctx(ctx) 把 logger 覆盖挂到 ctx
-fusion.EFrom(auditEngine, Users).Where(...).All(auditEngine.Ctx(ctx))
+auditEngine.Tx(ctx, func(c context.Context) error {
+    _, err := auditEngine.From(Users).Where(...).One(c)
+    return err
+})
 ```
+
+## 流式读取
+
+```go
+// 大结果集逐行处理，内存中只保留当前行；查询出错以 error 返回，不会静默少几行
+err := fusion.From(Events, db).OrderBy(Events.Proto.ID.Asc()).Iterate(ctx, func(e Event) error {
+    sink.Write(e)
+    if sink.Full() {
+        return fusion.ErrStopIterate   // 或 io.EOF：正常提前结束，Iterate 返回 nil
+    }
+    return nil                        // 返回其它 error：停止迭代并原样返回
+})
+```
+
+迭代期间结果集占着一个连接。`Iterate` 不能与 `Preload` 同时使用（流式读取无法边读边回填关联，调用直接返回 error）；
+需要关联请用 `All`，或去掉 `Preload` 后按主键分段（`Where(pk > last).Limit(n)`）自己驱动。
+从同一个基础查询派生多条查询时用 `Clone()`，避免互相追加条件。
 
 ## 集合查询（UNION/CTE/窗口）
 
@@ -268,7 +386,7 @@ q2 := fusion.From(Archived, db).Where(Archived.Proto.State.Eq("off"))
 all, _ := fusion.Union(q1, q2).OrderBy(/* ... */).All(ctx)
 // 也支持 fusion.UnionAll / Intersect / Except
 
-// CTE / WITH（递归：评论楼中楼）
+// CTE / WITH（递归：评论楼中楼）。CTE 体里的 ? / $N 占位符自动重写，参数并入外层
 fusion.From(Comments, db).
     With("tree", `SELECT ... UNION ALL SELECT ... JOIN tree ON ...`,
         []any{rootID}, true /*recursive*/).
@@ -283,6 +401,27 @@ fusion.From(Emps, db).Select(
 // 也支持 fusion.Rank / DenseRank / Lag(col) / Lead(col) / Sum(col).Over(...)
 ```
 
+## 安全护栏一览
+
+这些行为会把以前“静默出错”的路径变成明确的 error（下游升级时请留意）：
+
+| 场景 | 行为 |
+|---|---|
+| `Delete` 不带条件（含条件链里是空表达式） | `fusion.ErrMissingWhereClause`，不发语句；全表删除须显式 `.AllRows()` |
+| 复合主键上 `DeleteByID` / `DeleteByIDs` 缺列、多出未知列、值为 nil | 报错，不会退化成更大范围的删除 |
+| 按主键 `Update` 时主键为零值且未 `Set`，或为 NULL | 报错（以前生成 `WHERE id = 0`，静默影响 0 行） |
+| ctx 里的事务属于另一个 `*sql.DB` | `fusion.ErrTxCrossDatabase` |
+| Upsert 缺动作 / 列名拼错 / 传了别的表的列 / PG 缺冲突目标 | 发 SQL 之前报错 |
+| 自定义 `Valuer` 返回 error | 写入失败（以前批量路径会吞掉后写成 NULL） |
+| `In(空列表)` | `IN ()` 不再是语法错误：`IN` 恒假、`NOT IN` 恒真 |
+| `Iterate` 与 `Preload` 同时使用 | 报错（以前静默忽略，关联停在“未加载”） |
+| SQLite 上 `ForUpdate()` | 报错说明（以前发给 SQLite 拿回一句语法错误） |
+| 用手工 `new` 出来的实例上的字段构造表达式 | panic 并指向 `Users.Proto.Xxx`（以前生成 `"" = $1`） |
+
+MySQL 按默认的“实际变化行数”报告受影响行数：`UPDATE` 写入了相同的值时 `RowsAffected` 为 0，
+`ExpectAffected(1)` 会判为不符。需要按“匹配到的行数”计数时在 DSN 里加 `clientFoundRows=true`。
+这个开关不影响 Upsert 的主键回填（见「写入」）。
+
 ## 敏感字段脱敏
 
 日志中敏感列的参数值自动替换为 `***`（默认含 password/token/api_key 等常见名）：
@@ -291,10 +430,9 @@ fusion.From(Emps, db).Select(
 fusion.AddSensitiveColumn("ssn", "credit_card")            // 追加
 fusion.SetSensitiveColumns([]string{"password", "token"})   // 覆盖
 fusion.SetRedactionEnabled(false)                           // 关闭（默认开）
-// 覆盖 WHERE/SET 的 col=? / col IN(...) / col BETWEEN / col LIKE 模式；
-// INSERT VALUES 的列映射保守不脱敏（用户可用 AddQueryHook 自行处理）。
+// 覆盖 WHERE / SET / ON 里的 col = ?、col IN (...)、col BETWEEN ... AND ...、col [NOT] LIKE ?，
+// 以及 INSERT ... VALUES (...) 的列位置映射（多行 VALUES 按列循环）。带引号的标识符（fusion 生成的 SQL）同样识别。
 ```
-
 
 ## 日志
 
@@ -304,18 +442,51 @@ fusion.SetLogger(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
     Level: slog.LevelDebug,
 })))
 
+// 看可直接粘贴进 SQL 工具的完整语句
+fusion.SetLogger(slog.New(fusion.NewDebugSQLHandler(os.Stdout, slog.LevelDebug)))
+
 // 桥接 zap: fusion.SetLogger(slog.New(zapslog.New(zapLogger.Core())))
 
-// 拦截所有查询做审计
+// 拦截所有查询做审计（语句执行完之后触发；钩子返回的 error 只记一条 Warn，不会让调用方误以为语句失败）
 fusion.AddQueryHook(func(ctx context.Context, info fusion.QueryInfo) error {
     auditLog(info.Op, info.SQL, info.Duration, info.RowsAffected)
     return nil
 })
 ```
 
+默认 logger 是 Level=Warn 的 stderr text logger：记慢查询和错误，SQL 需设 Debug 级才看。
+
+## 测试
+
+```bash
+# 默认套件：SQLite，不需要任何外部依赖
+go test ./...
+
+# PostgreSQL / MySQL 实库套件：本机有 Docker 即可，不需要预先起容器，也不占用固定端口
+go test -tags postgres -run 'TestPG_|TestRealPG_' .
+go test -tags mysql   -run 'TestMySQL_|TestRealMySQL_' .
+
+# 已有数据库时用环境变量指定 DSN（CI 的 service 容器走这条路）
+TEST_PG_DSN="host=localhost port=5432 user=fusion password=fusion dbname=fusion_test sslmode=disable" \
+  go test -tags postgres -run 'TestPG_' .
+TEST_MYSQL_DSN="root:fusion@tcp(localhost:3306)/fusion_test?parseTime=true&multiStatements=true" \
+  go test -tags mysql -run 'TestMySQL_' .
+```
+
+没设 DSN 时，测试进程会按需启动一个**一次性容器**：
+
+- 端口发布到回环地址的**临时端口**（`docker -p 127.0.0.1::5432`），由 Docker 挑空闲端口，
+  不抢 5432/3306，也不会和本机已在运行的容器/服务冲突；实际端口通过 `docker port` 读取。
+- 优先用本机已有的镜像（`TEST_PG_IMAGE` / `TEST_MYSQL_IMAGE` 可指定），都没有才拉取默认镜像。
+- 数据目录挂 tmpfs、带内存/CPU 上限；每个测试进程启动一次，`TestMain` 退出（含 Ctrl-C）时删除。
+- 没有 Docker 也没设 DSN：相关用例 `t.Skip`，默认套件照常通过。
+- 进程被强杀留下孤儿容器时：`docker rm -f $(docker ps -aq --filter label=fusion-itest=1)`。
+  调试时设 `FUSION_ITEST_KEEP=1` 可保留现场。
+
 ## 设计文档
 
-详见 [docs/DESIGN.md](docs/DESIGN.md)，包含 9 项核心设计决策的完整推理。
+详见 [docs/DESIGN.md](docs/DESIGN.md)：9 项核心设计决策的完整推理，以及「十、加固决策」里本轮回归修复
+确定下来的行为。变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 代码生成 CLI（`fusion/cmd/fusion-gen`）为**远期可选项**：反向迁移的运行时路线
 > （`LoadSchema` + `Bind` + `AutoRegisterRelations`）已覆盖核心能力，CLI 仅在需要
@@ -335,6 +506,8 @@ cat, _ := fusion.LoadSchema(ctx, db, dialect.SQLiteDialect, "users", "posts")
 
 // 2) Bind：校验模型 vs 数据库是否漂移（启动期 fail-fast）
 fusion.MustBind(cat, Users)  // 列缺失/多余/主键不一致 → panic 报具体差异
+// 可选：把“库列允许 NULL、模型却用非指针 Col[T] 接收”（NULL 会被读成零值）也当作漂移
+fusion.MustBindWith(cat, Users, fusion.BindOptions{Nullable: true})
 
 // 3) AutoRegisterRelations：从外键自动注册 belongs_to + has_many（手动优先）
 fusion.AutoRegisterRelations(cat)
@@ -359,7 +532,7 @@ fusion.AutoRegisterRelations(cat)
 
 ## 支持的 Go 版本
 
-Go 1.26+（Go 1.27 泛型方法增强为远期可选项）。
+Go 1.27+（Engine 的查询/写入入口是泛型方法）。
 
 ## License
 
