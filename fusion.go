@@ -26,10 +26,6 @@ import (
 	"github.com/sth4me/fusion/tx"
 )
 
-// ErrExpectAffectedMismatch 期望受影响行数不符（乐观锁冲突，见 Updater.ExpectAffected）。
-// re-export query 包哨兵：调用方 errors.Is(err, fusion.ErrExpectAffectedMismatch) 识别。
-var ErrExpectAffectedMismatch = query.ErrExpectAffectedMismatch
-
 // 默认方言（全局）。可由 SetDefaultDialect 修改；读写在 defaultDialectMu 下，
 // 消除原无锁访问的 data race。
 var (
@@ -56,13 +52,27 @@ type DB = query.QueryExecer
 
 // Open 打开数据库连接，返回原始 *sql.DB（供 Close/Ping）和 ctx 感知的 DB。
 // d 作为全局默认方言（调 SetDefaultDialect）。
+//
+// 返回的 DB 句柄自带方言：之后即使再 SetDefaultDialect/Open 另一个库，
+// 用这个句柄执行的语句仍按 d 渲染。多库场景建议改用 New(db, WithDialect(d))
+// 创建独立 Engine，完全不碰全局默认方言。
 func Open(driverName, dsn string, d dialect.Dialect) (*sql.DB, DB, error) {
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
 		return nil, nil, err
 	}
 	SetDefaultDialect(d)
-	return db, WrapDB(db), nil
+	return db, &ctxExecer{Execer: tx.WrapDB(db), d: d}, nil
+}
+
+// tableMeta 返回 t 的元数据。Register 之前 *meta.Table 变量是 nil（常见于启动时忘了调
+// model.RegisterAll）：带着 nil 的表构造查询只会在很深的地方空指针 panic，这里直接指出原因。
+func tableMeta[T any](t *meta.Table[T]) *meta.ModelMeta {
+	if t == nil || t.Meta == nil {
+		panic("fusion: nil *meta.Table — the table variable was not assigned; " +
+			"call fusion.Register[T](\"table\") (e.g. in model.RegisterAll) before using it")
+	}
+	return t.Meta
 }
 
 // Register 注册模型并返回 Table[T]。name 为表名（空则用类型名蛇形化）。
@@ -71,83 +81,93 @@ func Register[T any](name string) *meta.Table[T] {
 	return meta.Register[T](name)
 }
 
-// From 返回绑定到 table、通过 db 执行的 Query[T]，使用默认方言。
+// From 返回绑定到 table、通过 db 执行的 Query[T]。
+// 方言取句柄自带的（fusion.Open 的返回值），否则用全局默认方言。
+//
+// db 可以是裸 *sql.DB、fusion.Open/WrapDB 的返回值或 *sql.Tx。裸 *sql.DB 会被自动
+// 包装：在 fusion.Tx 回调里传同一个 ctx 即自动走事务（见 tx.Execer）。
 func From[T any](t *meta.Table[T], db DB) *query.Query[T] {
-	return query.New[T](t, DefaultDialect(), db)
+	return query.New[T](t, dialectOf(db), asExecer(db))
 }
 
-// FromDialect 同 From，但指定方言。
+// FromDialect 同 From，但指定方言（覆盖句柄自带/全局默认）。
 func FromDialect[T any](t *meta.Table[T], db DB, d dialect.Dialect) *query.Query[T] {
-	return query.New[T](t, d, db)
+	return query.New[T](t, d, asExecer(db))
 }
 
 // Insert 返回绑定到 target 实体的 Inserter（插入 target 中已 Set 的字段）。
 // 无 Where 的 Update 自动按主键更新；Insert 支持 .OnConflict 做 Upsert。
 func Insert[T any](t *meta.Table[T], db DB, target *T) *query.Inserter[T] {
-	return query.NewInsert[T](t, DefaultDialect(), db, target)
+	return query.NewInsert[T](t, dialectOf(db), asExecer(db), target)
 }
 
-// InsertBatch 批量插入。targets 的已 Set 列取并集，缺失列填 NULL。
-// RETURNING 路径逐行回填主键；MySQL 旧版只回填首个主键（文档限制）。
+// InsertBatch 批量插入。各行按“已 Set 的列集合”分组，每组一条多行 INSERT，没 Set 的列由数据库默认值填充；
+// 需要多条语句时整体在一个事务里（已在事务中则用 SAVEPOINT）。
+// 没有 RETURNING 的数据库（MySQL）在行里没提供自增主键时逐行插入，每行各自回填主键。
 func InsertBatch[T any](t *meta.Table[T], db DB, targets []*T) *query.Inserter[T] {
-	return query.NewInsertBatch[T](t, DefaultDialect(), db, targets)
+	return query.NewInsertBatch[T](t, dialectOf(db), asExecer(db), targets)
 }
 
 // Upsert 是 Insert 的别名，语义提示用 OnConflict（INSERT...ON CONFLICT/ON DUPLICATE KEY）。
 // 用法：fusion.Upsert(Users, db, &u).OnConflict([]string{"id"}, []string{"name"}).Exec(ctx)
 func Upsert[T any](t *meta.Table[T], db DB, target *T) *query.Inserter[T] {
-	return query.NewInsert[T](t, DefaultDialect(), db, target)
+	return query.NewInsert[T](t, dialectOf(db), asExecer(db), target)
 }
 
 // InsertDialect 同 Insert，但指定方言。
 func InsertDialect[T any](t *meta.Table[T], db DB, d dialect.Dialect, target *T) *query.Inserter[T] {
-	return query.NewInsert[T](t, d, db, target)
+	return query.NewInsert[T](t, d, asExecer(db), target)
 }
 
 // Update 返回绑定到 target 实体的 Updater（仅更新 set==true 的字段，见 #3）。
 func Update[T any](t *meta.Table[T], db DB, target *T) *query.Updater[T] {
-	return query.NewUpdate[T](t, DefaultDialect(), db, target)
+	return query.NewUpdate[T](t, dialectOf(db), asExecer(db), target)
 }
 
 // UpdateDialect 同 Update，但指定方言。
 func UpdateDialect[T any](t *meta.Table[T], db DB, d dialect.Dialect, target *T) *query.Updater[T] {
-	return query.NewUpdate[T](t, d, db, target)
+	return query.NewUpdate[T](t, d, asExecer(db), target)
 }
 
 // Delete 返回 Deleter。
 func Delete[T any](t *meta.Table[T], db DB) *query.Deleter[T] {
-	return query.NewDelete[T](t, DefaultDialect(), db)
+	return query.NewDelete[T](t, dialectOf(db), asExecer(db))
 }
 
 // DeleteDialect 同 Delete，但指定方言。
 func DeleteDialect[T any](t *meta.Table[T], db DB, d dialect.Dialect) *query.Deleter[T] {
-	return query.NewDelete[T](t, d, db)
+	return query.NewDelete[T](t, d, asExecer(db))
 }
 
 // DeleteByID 按主键删除单条（无需手动 Where）。
 // id 为单个标量，绑定到模型的【首个】主键列（适用于单列主键）。
+// 模型是复合主键时 Exec 返回错误：请改用 DeleteByIDs 传入全部主键列，避免只按首列匹配而多删。
 // 复合主键请用 DeleteByIDs 传入"列名→值"映射。
 func DeleteByID[T any](t *meta.Table[T], db DB, id any) *query.Deleter[T] {
-	pkCols := t.Meta.PrimaryKeyColumns()
+	pkCols := tableMeta(t).PrimaryKeyColumns()
 	if len(pkCols) == 0 {
-		return query.NewDeleteByID[T](t, DefaultDialect(), db, nil)
+		return query.NewDeleteByID[T](t, dialectOf(db), asExecer(db), nil)
 	}
-	return query.NewDeleteByID[T](t, DefaultDialect(), db, map[string]any{pkCols[0]: id})
+	return query.NewDeleteByID[T](t, dialectOf(db), asExecer(db), map[string]any{pkCols[0]: id})
 }
 
 // DeleteByIDs 按主键删除单条，支持复合主键。
 // ids 为"主键列名 → 值"映射，如 map[string]any{"user_id": 1, "role_id": 2}。
+// 必须提供全部主键列；缺列或多出未知列名时 Exec 返回错误（不会退化为更大范围的删除）。
 func DeleteByIDs[T any](t *meta.Table[T], db DB, ids map[string]any) *query.Deleter[T] {
-	return query.NewDeleteByID[T](t, DefaultDialect(), db, ids)
+	return query.NewDeleteByID[T](t, dialectOf(db), asExecer(db), ids)
 }
 
-// Raw 执行原始 SQL，扫描进 *[]T。out 必须指向已注册模型类型的切片。
+// Raw 执行原始 SQL，扫描进 *[]T。out 必须指向模型类型的切片（T 是全包装模型；
+// 已注册则复用注册元数据，未注册则按模型结构分析，不占用“类型→表名”注册槽位）。
 // 这是兜底机制（见设计目标：最终允许 raw 语句）。
 func Raw[T any](out *[]T, ctx context.Context, db DB, sqlStr string, args ...any) error {
-	m, err := meta.Analyze[T]() // 按类型现场分析，不占用“类型→表名”注册表槽位
+	m, err := meta.Analyze[T]()
 	if err != nil {
-		return err
+		return fmt.Errorf("fusion: raw query: %w", err)
 	}
+	db = asExecer(db)
+	ctx = logging.CtxFrom(ctx, db)
 	start := time.Now()
 	rows, err := db.QueryContext(ctx, sqlStr, args...)
 	if err != nil {
@@ -166,10 +186,12 @@ func Raw[T any](out *[]T, ctx context.Context, db DB, sqlStr string, args ...any
 
 // Exec 执行原始写 SQL（INSERT/UPDATE/DELETE，含 ON CONFLICT 累加等复杂语句）。
 // 与 Raw 对称：Raw 用于扫描 SELECT 结果，Exec 用于不扫描的写操作。
-// db 若是 WrapDB 的结果则事务感知（ETx 回调内走事务连接）。
+// db 若是裸 *sql.DB、fusion.Open/WrapDB 的返回值则事务感知（Tx 回调内走事务连接）。
 // 适合：OnConflict 不支持的累加语义、批量 UPDATE FROM、DDL 局部补丁等。
 // 返回 sql.Result（可取 RowsAffected）。
 func Exec(ctx context.Context, db DB, sqlStr string, args ...any) (sql.Result, error) {
+	db = asExecer(db)
+	ctx = logging.CtxFrom(ctx, db)
 	start := time.Now()
 	res, err := db.ExecContext(ctx, sqlStr, args...)
 	var rowsAffected int64
@@ -185,12 +207,14 @@ func Exec(ctx context.Context, db DB, sqlStr string, args ...any) (sql.Result, e
 
 // ExecReturning 执行原始写 SQL 并扫描 RETURNING 子句的结果（PostgreSQL/SQLite）。
 // 兼具 Exec（写）与 Raw（扫描）的能力，适合 INSERT ... RETURNING "id" 之类场景。
-// out 必须指向已注册模型类型的切片。
+// out 必须指向模型类型的切片。
 func ExecReturning[T any](out *[]T, ctx context.Context, db DB, sqlStr string, args ...any) error {
-	m, err := meta.Analyze[T]() // 按类型现场分析，不占用“类型→表名”注册表槽位
+	m, err := meta.Analyze[T]()
 	if err != nil {
-		return err
+		return fmt.Errorf("fusion: exec returning: %w", err)
 	}
+	db = asExecer(db)
+	ctx = logging.CtxFrom(ctx, db)
 	start := time.Now()
 	rows, err := db.QueryContext(ctx, sqlStr, args...)
 	if err != nil {
@@ -224,10 +248,24 @@ func SetDefaultTxMode(m TxMode) { tx.SetDefaultMode(m) }
 
 // Tx 在事务中执行 fn。fn 返回 nil 提交，返回 error 回滚。
 // 嵌套时按默认模式（或传入 mode）处理。db 应为 *sql.DB。
-// fn 中的 From/Insert/Update/Delete 若用 WrapDB 包装的 DB + 同一 ctx，自动走事务。
+//
+// fn 中的 From/Insert/Update/Delete 只要用同一个 db（裸 *sql.DB，或 fusion.Open/WrapDB 的句柄）
+// 并传 fn 收到的 ctx，就自动走这个事务；ctx 里带着 A 库的事务却用 B 库执行时返回
+// ErrTxCrossDatabase（见 tx.RunnerFor）。
 func Tx(ctx context.Context, db *sql.DB, fn func(ctx context.Context) error) error {
 	return tx.Tx(ctx, db, tx.DefaultMode(), fn)
 }
+
+// TxRunner 返回 ctx 里的当前事务（*sql.Tx）；不在事务中返回 nil。
+// 用于必须在同一事务连接上执行的原生语句，例如 PostgreSQL 行级安全：
+//
+//	fusion.Tx(ctx, db, func(ctx context.Context) error {
+//		_, err := fusion.TxRunner(ctx).ExecContext(ctx, "SET LOCAL app.store_id = $1", 7)
+//		...
+//	})
+//
+// 它返回的是标准库事务，绕过 fusion 的方言/日志，仅用于 fusion 没有覆盖的语句。
+func TxRunner(ctx context.Context) tx.Runner { return tx.FromContext(ctx) }
 
 // TxWithMode 同 Tx，但指定本次事务的模式（覆盖默认）。
 func TxWithMode(ctx context.Context, db *sql.DB, mode TxMode, fn func(ctx context.Context) error) error {
@@ -501,7 +539,28 @@ func BindModel(cat *Catalog, tab meta.TableOf) []SchemaDiff {
 
 // MustBind 同 BindModel，但有差异时 panic（启动期 fail-fast，抓模型/schema 漂移）。
 func MustBind(cat *Catalog, tab meta.TableOf) {
-	if diffs := schema.Bind(cat, tab); len(diffs) > 0 {
+	mustBind(schema.Bind(cat, tab), tab)
+}
+
+// BindOptions 控制 BindModelWith 的比对项（如可空性）。
+type BindOptions = schema.Options
+
+// BindModelWith 同 BindModel，并按 opts 追加比对项：
+//
+//	fusion.BindModelWith(cat, Users, fusion.BindOptions{Nullable: true})
+//
+// 可空性比对只报有损的方向（库列允许 NULL、模型却用非指针 Col[T] 接收）。
+func BindModelWith(cat *Catalog, tab meta.TableOf, opts BindOptions) []SchemaDiff {
+	return schema.BindWith(cat, tab, opts)
+}
+
+// MustBindWith 同 BindModelWith，但有差异时 panic。
+func MustBindWith(cat *Catalog, tab meta.TableOf, opts BindOptions) {
+	mustBind(schema.BindWith(cat, tab, opts), tab)
+}
+
+func mustBind(diffs []SchemaDiff, tab meta.TableOf) {
+	if len(diffs) > 0 {
 		panic(fmt.Sprintf("fusion: schema/model drift detected for %s:\n%s",
 			tab.ModelMeta().Type.String(), formatDiffs(diffs)))
 	}

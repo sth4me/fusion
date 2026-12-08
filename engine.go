@@ -15,14 +15,14 @@ import (
 
 // Engine 承载连接相关状态（数据库、方言、可选 logger/慢阈值/事务默认选项）。
 //
-// 设计：全局 API（fusion.From/SetDefaultDialect/...）委托给隐式的 defaultEngine，
+// 设计：全局 API（fusion.From/SetDefaultDialect/...）委托给全局默认方言与全局 logger，
 // 多库场景用 New 显式创建独立 Engine，互不干扰。模型注册（meta/relation/hook）
 // 仍是进程级全局，与 Engine 无关。
 type Engine struct {
 	db      *sql.DB
 	dialect dialect.Dialect
 	logger  *slog.Logger  // nil = 用全局 logging logger
-	slow    time.Duration // <0 = 用全局慢阈值；0 不影响（用全局）
+	slow    time.Duration // <0 = 用全局慢阈值
 	txMode  tx.Mode
 	txOpts  *tx.Options // 默认事务选项（隔离级别/重试），nil = 默认
 }
@@ -36,6 +36,7 @@ func WithDialect(d dialect.Dialect) Option {
 }
 
 // WithLogger 设置 Engine 专属 logger（覆盖全局，多库可各自记不同 logger）。
+// 对该 Engine 发出的所有语句生效（含 Preload、批量插入、事务内的语句），无需再调 Ctx。
 func WithLogger(l *slog.Logger) Option {
 	return func(e *Engine) { e.logger = l }
 }
@@ -103,13 +104,14 @@ func New(db *sql.DB, opts ...Option) *Engine {
 	return e
 }
 
-// SetDialect 修改 Engine 的方言。
+// SetDialect 修改 Engine 的方言。只影响之后创建的查询/写入。
 func (e *Engine) SetDialect(d dialect.Dialect) { e.dialect = d }
 
 // Dialect 返回 Engine 当前方言。
 func (e *Engine) Dialect() dialect.Dialect { return e.dialect }
 
 // DB 返回 Engine 的底层 *sql.DB（供 Close/Ping）。
+// 在 Engine.Tx 的回调里把这个 db 传给全局入口（fusion.From(Users, db)）同样会走事务。
 func (e *Engine) DB() *sql.DB { return e.db }
 
 // wrapCtx 把 Engine 的 logger/slow 覆盖挂到 ctx，供 logging.LogQuery 读取。
@@ -121,15 +123,26 @@ func (e *Engine) wrapCtx(ctx context.Context) context.Context {
 }
 
 // Ctx 返回挂了 Engine 的 logger/slow 覆盖的 ctx。
-// 供显式查询时传递：engine.From(Users).Where(...).All(engine.Ctx(ctx))。
-// 这样查询的日志走 Engine 的 logger 而非全局（多库各记不同 logger 的关键）。
-// Engine.Tx 内部已自动包装 ctx，事务回调里无需再调 Ctx。
+//
+// 现在只是可选的：Engine 交给查询层的执行器自带日志配置，engine.From(Users).All(ctx)
+// 直接传业务 ctx 也会走 Engine 的 logger。Ctx 留给两类场景：把 Engine 的日志配置带给
+// 不经 Engine 执行器的代码（如 fusion.Exec(ctx, engine.DB(), ...)），以及旧代码兼容。
 func (e *Engine) Ctx(ctx context.Context) context.Context {
 	return e.wrapCtx(ctx)
 }
 
-// wrapped 返回绑定 Engine 的 DB（ctx 感知）。
-func (e *Engine) wrapped() DB { return WrapDB(e.db) }
+// wrapped 返回绑定 Engine 的执行器：事务感知 + 自带方言 + 自带日志配置。
+func (e *Engine) wrapped() DB {
+	c := &ctxExecer{Execer: tx.WrapDB(e.db), d: e.dialect}
+	if e.logger != nil || e.slow >= 0 {
+		c.log = &logging.Override{Logger: e.logger, Slow: e.slow}
+	}
+	return c
+}
+
+// Execer 返回 Engine 的执行器句柄（fusion.DB）：可直接传给需要 fusion.DB 的函数，
+// 或调 QueryContext/ExecContext 执行原生 SQL。它事务感知、自带方言与 Engine 的日志配置。
+func (e *Engine) Execer() DB { return e.wrapped() }
 
 // From 返回绑定到 table、通过 Engine 执行的 Query[T]。
 // Go 1.27 泛型方法：engine.From(Users).Where(...).All(ctx)
@@ -165,7 +178,7 @@ func (e *Engine) Delete[T any](t *meta.Table[T]) *query.Deleter[T] {
 
 // DeleteByID 按单列主键删除（id 绑定到首个 PK 列）。复合主键用 DeleteByIDs。
 func (e *Engine) DeleteByID[T any](t *meta.Table[T], id any) *query.Deleter[T] {
-	pkCols := t.Meta.PrimaryKeyColumns()
+	pkCols := tableMeta(t).PrimaryKeyColumns()
 	if len(pkCols) == 0 {
 		return query.NewDeleteByID[T](t, e.dialect, e.wrapped(), nil)
 	}

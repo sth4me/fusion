@@ -10,6 +10,7 @@ package tx
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -46,6 +47,11 @@ func DefaultMode() Mode {
 	return defaultMode
 }
 
+// ErrTxCrossDatabase 表示 ctx 里的事务与要执行的语句不属于同一个 *sql.DB。
+// 例如在引擎 A 的事务回调里用引擎 B 写入：语句会被发到 A 的事务连接上（写进另一个库），
+// 这里直接报错而不是悄悄串库。
+var ErrTxCrossDatabase = errors.New("fusion: statement targets a different database than the transaction in ctx")
+
 // txKey 是 context 中事务状态的 key 类型（避免冲突）。
 type txKey struct{}
 
@@ -58,6 +64,7 @@ type frame struct {
 	spMu      sync.Mutex // savepoint 计数器锁（仅顶层帧使用）
 	spCounter int        // 顶层帧的 savepoint 计数器（命名唯一性）
 	top       *frame     // 指向顶层帧（内层用于访问计数器）
+	db        *sql.DB    // 开启事务的库；Beginner 不是 *sql.DB（如测试桩）时为 nil
 }
 
 // DB 接口：需要 BeginTx 能力的数据库。
@@ -74,7 +81,8 @@ type Runner interface {
 }
 
 // FromContext 从 ctx 提取当前事务的 Runner（若在事务中）。
-// 不在事务中返回 nil。
+// 不在事务中返回 nil。Runner 可直接执行 SQL（例如 PostgreSQL RLS 需要的
+// `SET LOCAL app.store_id = $1`：在事务回调里用它在同一个事务连接上执行）。
 func FromContext(ctx context.Context) Runner {
 	if f, ok := ctx.Value(txKey{}).(*frame); ok && f != nil {
 		if f.sqlTx != nil {
@@ -82,6 +90,29 @@ func FromContext(ctx context.Context) Runner {
 		}
 	}
 	return nil
+}
+
+// Owner 返回开启 ctx 中事务的 *sql.DB；不在事务中、或事务不是由 *sql.DB 开启时返回 nil。
+func Owner(ctx context.Context) *sql.DB {
+	if f, ok := ctx.Value(txKey{}).(*frame); ok && f != nil {
+		return f.db
+	}
+	return nil
+}
+
+// RunnerFor 返回 ctx 中属于 db 的事务 Runner：
+//   - ctx 里没有事务：返回 (nil, nil)，调用方走 db 本身。
+//   - 事务由其它 *sql.DB 开启：返回 ErrTxCrossDatabase（语句不应发到另一个库的事务上）。
+//   - db 为 nil（调用方不是某个具体的 *sql.DB）：不校验归属，有事务就用。
+func RunnerFor(ctx context.Context, db *sql.DB) (Runner, error) {
+	f, ok := ctx.Value(txKey{}).(*frame)
+	if !ok || f == nil || f.sqlTx == nil {
+		return nil, nil
+	}
+	if f.db != nil && db != nil && f.db != db {
+		return nil, ErrTxCrossDatabase
+	}
+	return f.sqlTx, nil
 }
 
 // Tx 在事务中执行 fn。fn 返回 nil 则提交，返回 error 则回滚。
@@ -110,10 +141,10 @@ type Option func(*Options)
 
 // TxWithOpts 同 Tx，但支持隔离级别与死锁重试。opts 为 nil 时等价于 Tx。
 //
-// 重试语义：仅当 fn 执行期间发生可重试错误（PG 40P01/40P02/40001，
-// MySQL 1213/1205，或错误信息含 "deadlock"/"try restarting transaction"）时，
-// 按 RetryDeadlocks 次数指数退避重试整个事务。fn 必须幂等（重试会重复执行）。
-// begin/commit 阶段的错误不重试。
+// 重试语义：只要整个事务（fn 的返回值，以及 commit 阶段的错误——PostgreSQL 的序列化失败
+// 40001 通常到 COMMIT 才暴露）是可重试错误（PG 40P01/40P02/40001，MySQL 1213/1205，
+// 或错误信息含 "deadlock"/"try restarting transaction"），就按 RetryDeadlocks 次数指数退避
+// 重试整个事务；其它错误立即返回。fn 必须幂等（重试会重复执行）。
 func TxWithOpts(ctx context.Context, db Beginner, mode Mode, opts *Options, fn func(ctx context.Context) error) error {
 	if mode == 0 {
 		mode = DefaultMode()
@@ -163,6 +194,20 @@ func TxWithOpts(ctx context.Context, db Beginner, mode Mode, opts *Options, fn f
 	return fmt.Errorf("fusion: tx failed after %d retries: %w", opts.RetryDeadlocks, lastErr)
 }
 
+// dbBase 由知道“自己背后是哪个 *sql.DB”的 Beginner 实现（*sql.DB 与 *Execer）。
+type dbBase interface{ Base() *sql.DB }
+
+// dbOwner 返回开启事务的库，用于校验后续语句的归属；测试桩等匿名 Beginner 返回 nil（不校验）。
+func dbOwner(db Beginner) *sql.DB {
+	switch b := db.(type) {
+	case *sql.DB:
+		return b
+	case dbBase:
+		return b.Base()
+	}
+	return nil
+}
+
 // runTop 执行顶层事务（BEGIN/COMMIT/ROLLBACK）。
 // attempt 仅用于日志/调试，0=首次。
 //
@@ -177,7 +222,7 @@ func runTop(ctx context.Context, db Beginner, mode Mode, opts *Options, fn func(
 	if err != nil {
 		return fmt.Errorf("fusion: begin tx: %w", err)
 	}
-	f := &frame{sqlTx: sqltx, mode: mode}
+	f := &frame{sqlTx: sqltx, mode: mode, db: dbOwner(db)}
 	f.top = f
 	childCtx := context.WithValue(ctx, txKey{}, f)
 
@@ -198,8 +243,6 @@ func runTop(ctx context.Context, db Beginner, mode Mode, opts *Options, fn func(
 	return nil
 }
 
-// isRetryableTxError 判断错误是否为可重试的事务错误（死锁/序列化失败）。
-// 通过字符串匹配识别 PG/MySQL 的 SQLState，避免引入驱动依赖。
 // isRetryableTxError 判断错误是否为可重试的事务错误（死锁/序列化失败）。
 //
 // 用带语义上下文的字符串匹配，避免裸数字（"1213"/"1205"）误判端口号/耗时/ID 等无关文本。

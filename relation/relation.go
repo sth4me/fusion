@@ -1,16 +1,19 @@
 // Package relation 提供关联关系注册（belongs_to/has_one/has_many/many_to_many）。
 //
 // 注册采用「全局注册 + 字段指针定位」（文档 #2）：传入回调函数取字段地址，
-// 反射算出字段在结构体内的索引、列名，建立 RelMeta 存进 registry。
-// Preload 时（见 Preload 函数）按 RelMeta 执行 IN 批量查询并回填。
+// 反射算出字段在结构体内的路径、列名，建立 RelMeta 存进 registry。
+// Preload 时按 RelMeta 执行 IN 批量查询并回填。
 //
 // 回调式取字段（func(u *User) any { return &u.Posts }）完全类型安全、零字符串，
-// 且能可靠拿到字段索引（回调内 u 是真实结构体指针）。
+// 且能可靠拿到字段路径（回调内 u 是真实结构体指针）。字段可以声明在嵌入的
+// 普通结构体里（mixin），路径会逐级记录（见 meta.FieldMeta.IndexPath）。
 //
 // 详见 docs/DESIGN.md 决策 5、6、#2、#7。
 package relation
 
 import (
+	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 
@@ -46,62 +49,91 @@ func (k Kind) String() string {
 type fieldInfo struct {
 	ownerType reflect.Type // 字段所属结构体类型（元素类型）
 	name      string       // 字段名
-	index     int          // 字段在结构体内的索引
+	index     int          // 字段在结构体内的首级索引（见 path）
+	path      []int        // 字段访问路径；字段在嵌入结构体里时不止一级
 	colName   string       // 列名（若字段是 Col[T]，否则空）
 	isCol     bool         // 是否为 Col[T]（普通字段）
 	isRel     bool         // 是否为 Rel[T]
 	isRelMany bool         // 是否为 RelMany[T]
 }
 
-// resolveField 执行回调拿到字段指针，反射解析出 fieldInfo。
-// picker 创建一个零值结构体，回调返回某字段地址；反射比对定位。
+// FieldRef 是回调式取字段的公开解析结果（见 ResolveField）。
+type FieldRef struct {
+	// OwnerType 是字段所属的结构体类型（picker 参数的元素类型）。
+	OwnerType reflect.Type
+	// Name 是字段名。
+	Name string
+	// Path 是字段在 OwnerType 内的访问路径（字段在嵌入结构体里时不止一级）。
+	Path []int
+	// FieldType 是字段类型，如 rel.Rel[Post]、col.Col[int64]。
+	FieldType reflect.Type
+}
+
+// ResolveField 执行 picker（形如 func(u *User) any { return &u.Posts }）并解析出它指向的字段。
+// 不修改任何注册表；供 PreloadRel 这类需要在运行期解析字段名的入口使用。
+// picker 不合法、或返回的不是它参数所指结构体的字段地址时返回 error。
+func ResolveField(picker any) (FieldRef, error) {
+	fi, err := resolveFieldErr(picker)
+	if err != nil {
+		return FieldRef{}, err
+	}
+	return FieldRef{OwnerType: fi.ownerType, Name: fi.name, Path: fi.path, FieldType: fi.ownerType.FieldByIndex(fi.path).Type}, nil
+}
+
+// resolveField 执行回调拿到字段指针并反射定位；不合法直接 panic（关联注册发生在 init 期，fail-fast）。
 func resolveField(picker any) fieldInfo {
-	// picker 形如 func(u *User) any { return &u.Posts }
+	fi, err := resolveFieldErr(picker)
+	if err != nil {
+		panic(err.Error())
+	}
+	return fi
+}
+
+func resolveFieldErr(picker any) (fieldInfo, error) {
 	pv := reflect.ValueOf(picker)
-	if pv.Kind() != reflect.Func {
-		panic("fusion: relation picker must be a func(*T) any")
+	if !pv.IsValid() || pv.Kind() != reflect.Func {
+		return fieldInfo{}, errors.New("fusion: relation picker must be a func(*T) any")
 	}
 	pt := pv.Type()
-	if pt.NumIn() != 1 || pt.In(0).Kind() != reflect.Ptr {
-		panic("fusion: relation picker must be func(*T) any")
+	if pt.NumIn() != 1 || pt.In(0).Kind() != reflect.Ptr || pt.IsVariadic() || pt.NumOut() != 1 {
+		return fieldInfo{}, errors.New("fusion: relation picker must be a func(*T) any")
 	}
 	ownerType := pt.In(0).Elem()
+	if ownerType.Kind() != reflect.Struct {
+		return fieldInfo{}, fmt.Errorf("fusion: relation picker parameter must be *struct, got %s", pt.In(0))
+	}
 	// 构造一个 ownerType 实例，调 picker 拿字段指针
 	inst := reflect.New(ownerType)
-	got := pv.Call([]reflect.Value{inst})[0]
-	if !got.IsValid() {
-		panic("fusion: relation picker returned invalid value")
+	out := pv.Call([]reflect.Value{inst})
+	if len(out) != 1 || !out[0].IsValid() {
+		return fieldInfo{}, errors.New("fusion: relation picker returned invalid value")
 	}
-	// 回调返回 any，可能是 *Col/*Rel/*RelMany 装在接口里；解接口取真实值。
+	got := out[0]
 	for got.Kind() == reflect.Interface {
+		if got.IsNil() {
+			return fieldInfo{}, errors.New("fusion: relation picker returned a nil value")
+		}
 		got = got.Elem()
 	}
-	if got.Kind() != reflect.Ptr {
-		panic("fusion: relation picker must return a field pointer")
+	if got.Kind() != reflect.Ptr || got.IsNil() {
+		return fieldInfo{}, errors.New("fusion: relation picker must return a field pointer")
 	}
-	// got 是指向 ownerType 某字段的指针。通过 unsafe 算偏移定位字段索引。
-	instBase := inst.Pointer()
-	fieldPtr := got.Pointer()
-	if fieldPtr < instBase {
-		panic("fusion: relation picker returned invalid field pointer")
+	// got 是指向 ownerType 某字段的指针。按相对偏移在类型上定位字段路径。
+	if got.Pointer() < inst.Pointer() {
+		return fieldInfo{}, errors.New("fusion: relation picker returned a pointer outside its argument")
 	}
-	offset := fieldPtr - instBase
-	// 遍历字段找 offset 匹配
-	idx := -1
-	for i := 0; i < ownerType.NumField(); i++ {
-		if ownerType.Field(i).Offset == offset {
-			idx = i
-			break
-		}
+	path := locateField(ownerType, got.Type().Elem(), got.Pointer()-inst.Pointer())
+	if path == nil {
+		return fieldInfo{}, fmt.Errorf(
+			"fusion: relation picker must return a pointer to a field of %s (got %s)",
+			ownerType, got.Type())
 	}
-	if idx < 0 {
-		panic("fusion: relation field not found by offset")
-	}
-	f := ownerType.Field(idx)
+	f := ownerType.FieldByIndex(path)
 	fi := fieldInfo{
 		ownerType: ownerType,
 		name:      f.Name,
-		index:     idx,
+		index:     path[0],
+		path:      path,
 	}
 	// 判断字段类型（按类型字符串前缀，避免导入 col/rel 包循环）
 	typeStr := f.Type.String()
@@ -114,20 +146,42 @@ func resolveField(picker any) fieldInfo {
 	case hasPrefix(typeStr, "rel.RelMany["):
 		fi.isRelMany = true
 	}
-	return fi
+	return fi, nil
 }
 
-// lookupColumn 从已注册模型元数据取列名（蛇形或 db tag）。
+// locateField 在结构体类型 t 上按（字段类型, 相对偏移）定位字段的访问路径。
+// 字段可能是嵌入结构体里提升上来的，所以每命中一个嵌入结构体就带着修正后的偏移递归进去。
+// 找不到返回 nil。
+func locateField(t reflect.Type, target reflect.Type, offset uintptr) []int {
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		if sf.Type == target && sf.Offset == offset {
+			return []int{i}
+		}
+		if sf.Anonymous && sf.Type.Kind() == reflect.Struct && offset >= sf.Offset {
+			if p := locateField(sf.Type, target, offset-sf.Offset); p != nil {
+				return append([]int{i}, p...)
+			}
+		}
+	}
+	return nil
+}
+
+// lookupColumn 取字段的列名（蛇形或 db tag）。模型已注册用注册元数据，否则现场分析。
 func lookupColumn(ownerType reflect.Type, fieldName string) string {
-	tab := meta.Lookup(ownerType)
-	if tab == nil {
+	var mm *meta.ModelMeta
+	if tab := meta.Lookup(ownerType); tab != nil {
+		mm = tab.ModelMeta()
+	} else if m, err := meta.AnalyzeType(ownerType); err == nil {
+		mm = m
+	}
+	if mm == nil {
 		return ""
 	}
-	fm := tab.ModelMeta().FieldByName(fieldName)
-	if fm == nil {
-		return ""
+	if fm := mm.FieldByName(fieldName); fm != nil {
+		return fm.Column
 	}
-	return fm.Column
+	return ""
 }
 
 // RelMeta 描述一个关联关系。Preload 时据此执行查询与回填。
@@ -135,17 +189,22 @@ type RelMeta struct {
 	Kind           Kind
 	ParentType     reflect.Type // 父模型元素类型（如 User）
 	ChildType      reflect.Type // 子模型元素类型（如 Post）
-	FieldIndex     int          // 关联字段（Rel/RelMany）在父结构体内的索引
+	FieldPath      []int        // 关联字段（Rel/RelMany）在父结构体内的访问路径
 	FieldIsRelMany bool         // true=RelMany（has_many/m2m）
 
 	// 外键：belongs_to 时 FK 在父表（FKOwner=ParentType）；has_* 时在子表（FKOwner=ChildType）
 	FKIsOnChild bool         // 外键是否在子表（has_one/has_many=true，belongs_to=false）
 	FKOwner     reflect.Type // 外键所在结构体类型
 	FKCol       string       // 外键列名
-	FKIndex     int          // 外键字段在 FKOwner 结构体内的索引
+	FKPath      []int        // 外键字段在 FKOwner 结构体内的访问路径
 	RefOwner    reflect.Type // 引用键所在结构体类型
 	RefCol      string       // 引用键列名
-	RefIndex    int          // 引用键字段在 RefOwner 结构体内的索引
+	RefPath     []int        // 引用键字段在 RefOwner 结构体内的访问路径
+
+	// 以下单级索引字段保留向后兼容；字段在嵌入结构体里时不足以定位，请改用上面的 *Path。
+	FieldIndex int // Deprecated: 改用 FieldPath。
+	FKIndex    int // Deprecated: 改用 FKPath。
+	RefIndex   int // Deprecated: 改用 RefPath。
 
 	// m2m 额外
 	JoinMeta *JoinMeta
@@ -153,11 +212,14 @@ type RelMeta struct {
 
 // JoinMeta 描述多对多连接表信息（文档 #7 强制建模 B）。
 type JoinMeta struct {
-	JoinType   reflect.Type // 连接表元素类型
-	LeftFKCol  string
-	LeftFKIdx  int
-	RightFKCol string
-	RightFKIdx int
+	JoinType    reflect.Type // 连接表元素类型
+	LeftFKCol   string       // 连接表指向父的外键列
+	LeftFKPath  []int
+	RightFKCol  string // 连接表指向子的外键列
+	RightFKPath []int
+
+	LeftFKIdx  int // Deprecated: 改用 LeftFKPath。
+	RightFKIdx int // Deprecated: 改用 RightFKPath。
 }
 
 type regKey struct {
@@ -197,24 +259,27 @@ func BelongsTo(relField, parentFK, ref any) *RelMeta {
 // 默认 FKIsOnChild=true（has_one/has_many）；belongs_to 调用后覆盖。
 func doRegister(kind Kind, relField, fkField, refField any) *RelMeta {
 	rf := resolveField(relField)
-	fk := resolveField(fkField)
-	ref := resolveField(refField)
-
-	// 推断子类型
-	childType := inferChildType(rf)
+	fk := mustCol(fkField)
+	ref := mustCol(refField)
+	if !rf.isRel && !rf.isRelMany {
+		panic(fmt.Sprintf("fusion: relation picker must point to a rel.Rel/rel.RelMany field, got %s", rf.ownerType.FieldByIndex(rf.path).Type))
+	}
 
 	rm := &RelMeta{
 		Kind:           kind,
 		ParentType:     rf.ownerType,
-		ChildType:      childType,
+		ChildType:      inferChildType(rf),
+		FieldPath:      rf.path,
 		FieldIndex:     rf.index,
 		FieldIsRelMany: rf.isRelMany,
 		FKIsOnChild:    true, // 默认；belongs_to 覆盖
 		FKOwner:        fk.ownerType,
 		FKCol:          fk.colName,
+		FKPath:         fk.path,
 		FKIndex:        fk.index,
 		RefOwner:       ref.ownerType,
 		RefCol:         ref.colName,
+		RefPath:        ref.path,
 		RefIndex:       ref.index,
 	}
 
@@ -222,6 +287,16 @@ func doRegister(kind Kind, relField, fkField, refField any) *RelMeta {
 	registry[regKey{rf.ownerType, rf.name}] = rm
 	mu.Unlock()
 	return rm
+}
+
+// mustCol 解析一个必须指向 Col 字段的 picker；否则 panic（列名解析不出来，关联无法工作）。
+func mustCol(picker any) fieldInfo {
+	fi := resolveField(picker)
+	if !fi.isCol || fi.colName == "" {
+		panic(fmt.Sprintf("fusion: relation key picker must point to a col.Col field of a model, got %s",
+			fi.ownerType.FieldByIndex(fi.path).Type))
+	}
+	return fi
 }
 
 // ManyToMany 注册多对多关联（文档 #7 强制建模 B）。
@@ -232,27 +307,36 @@ func doRegister(kind Kind, relField, fkField, refField any) *RelMeta {
 //   - childRef:    func(p *Post) any { return &p.ID }
 func ManyToMany(relField, joinLeftFK, joinRightFK, parentRef, childRef any) *RelMeta {
 	rf := resolveField(relField)
-	lf := resolveField(joinLeftFK)
-	rt := resolveField(joinRightFK)
-	pr := resolveField(parentRef)
-	cr := resolveField(childRef)
+	if !rf.isRel && !rf.isRelMany {
+		panic(fmt.Sprintf("fusion: relation picker must point to a rel.Rel/rel.RelMany field, got %s", rf.ownerType.FieldByIndex(rf.path).Type))
+	}
+	lf := mustCol(joinLeftFK)
+	rt := mustCol(joinRightFK)
+	pr := mustCol(parentRef)
+	cr := mustCol(childRef)
 
 	rm := &RelMeta{
 		Kind:           KindManyToMany,
 		ParentType:     rf.ownerType,
 		ChildType:      inferChildType(rf),
+		FieldPath:      rf.path,
 		FieldIndex:     rf.index,
-		FieldIsRelMany: true,
+		FieldIsRelMany: rf.isRelMany,
 		FKCol:          lf.colName, // Preload 用连接表左外键收集父 ID
+		FKPath:         lf.path,
 		FKIndex:        lf.index,
+		RefOwner:       cr.ownerType,
 		RefCol:         cr.colName,
+		RefPath:        cr.path,
 		RefIndex:       cr.index,
 		JoinMeta: &JoinMeta{
-			JoinType:   lf.ownerType,
-			LeftFKCol:  lf.colName,
-			LeftFKIdx:  lf.index,
-			RightFKCol: rt.colName,
-			RightFKIdx: rt.index,
+			JoinType:    lf.ownerType,
+			LeftFKCol:   lf.colName,
+			LeftFKPath:  lf.path,
+			LeftFKIdx:   lf.index,
+			RightFKCol:  rt.colName,
+			RightFKPath: rt.path,
+			RightFKIdx:  rt.index,
 		},
 	}
 	_ = pr
@@ -262,20 +346,17 @@ func ManyToMany(relField, joinLeftFK, joinRightFK, parentRef, childRef any) *Rel
 	return rm
 }
 
-// inferChildType 从 rel 字段类型（Rel[T]/RelMany[T]）提取 T。
+// inferChildType 从 rel 字段的类型参数提取子模型类型。
+// 直接读描述符的方法签名（Rel[T].LoadedPtr() *T、RelMany[T].All() []T），
+// 不依赖子模型是否已注册——关联可以先于子模型 Register。
 func inferChildType(rf fieldInfo) reflect.Type {
-	// rf.ownerType.Field(rf.index).Type 形如 rel.RelMany[Post]
-	ft := rf.ownerType.Field(rf.index).Type
-	s := ft.String()
-	// 解析 "rel.RelMany[X]" 或 "rel.Rel[X]" 中的类型名 X
-	for _, prefix := range []string{"rel.RelMany[", "rel.Rel["} {
-		if i := indexOf(s, prefix); i >= 0 {
-			rest := s[i+len(prefix):]
-			if j := lastIndexByte(rest, ']'); j >= 0 {
-				rest = rest[:j]
-				return meta.LookupByName(rest)
-			}
-		}
+	ft := rf.ownerType.FieldByIndex(rf.path).Type
+	pt := reflect.PointerTo(ft)
+	if m, ok := pt.MethodByName("LoadedPtr"); ok {
+		return m.Type.Out(0).Elem()
+	}
+	if m, ok := pt.MethodByName("All"); ok {
+		return m.Type.Out(0).Elem()
 	}
 	return nil
 }
@@ -303,20 +384,4 @@ func AllRelations(parentType reflect.Type) []*RelMeta {
 // 辅助
 func hasPrefix(s, p string) bool {
 	return len(s) >= len(p) && s[:len(p)] == p
-}
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
-}
-func lastIndexByte(s string, b byte) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == b {
-			return i
-		}
-	}
-	return -1
 }

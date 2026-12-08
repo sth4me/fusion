@@ -3,11 +3,9 @@ package query
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/sth4me/fusion/builder"
 	"github.com/sth4me/fusion/dialect"
-	"github.com/sth4me/fusion/logging"
 	"github.com/sth4me/fusion/meta"
 	"github.com/sth4me/fusion/scan"
 )
@@ -45,15 +43,15 @@ func (c *Compound[T]) All(ctx context.Context) ([]T, error) {
 		Offset: c.offset,
 	}
 	sqlStr, args := builder.BuildCompound(cq, c.d)
-	start := time.Now()
-	rows, err := c.execer.QueryContext(ctx, sqlStr, args...)
+	l := beginLog(ctx, c.execer, "SELECT", sqlStr, args)
+	rows, err := c.execer.QueryContext(l.ctx, sqlStr, args...)
 	if err != nil {
-		logging.LogQuery(ctx, logging.QueryInfo{Op: "SELECT", SQL: sqlStr, Args: args, Duration: time.Since(start), Err: err})
+		l.done(0, err)
 		return nil, fmt.Errorf("fusion: compound query: %w (sql=%s)", err, sqlStr)
 	}
 	defer rows.Close()
 	result, scanErr := scan.All[T](rows, c.arms[0].meta)
-	logging.LogQuery(ctx, logging.QueryInfo{Op: "SELECT", SQL: sqlStr, Args: args, Duration: time.Since(start), RowsAffected: int64(len(result)), Err: scanErr})
+	l.done(int64(len(result)), scanErr)
 	if scanErr != nil {
 		return result, scanErr
 	}

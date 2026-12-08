@@ -33,7 +33,7 @@ func openEngineDB(t *testing.T, ddl string) *sql.DB {
 	return db
 }
 
-// TestE2E_EngineBasic 基本：New + EFrom/EInsert 全流程。
+// TestE2E_EngineBasic 基本：New + From/Insert 全流程。
 func TestE2E_EngineBasic(t *testing.T) {
 	db := openEngineDB(t, `CREATE TABLE eusers (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)`)
 	defer db.Close()
@@ -153,7 +153,7 @@ func TestE2E_EngineTx(t *testing.T) {
 		return engine.Insert(Users, u).Exec(ctx)
 	})
 	if err != nil {
-		t.Fatalf("ETx commit: %v", err)
+		t.Fatalf("engine.Tx commit: %v", err)
 	}
 	all, _ := engine.From(Users).All(context.Background())
 	if len(all) != 1 || all[0].Name.Get() != "tx-commit" {

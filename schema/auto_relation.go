@@ -90,47 +90,49 @@ type Logger interface {
 // 字段约定：子表上有 Rel[父表类型] 字段（名为 belongsToField），FK 列（Col）也在子表。
 func tryRegisterBelongsTo(childType, parentType reflect.Type, fkCol, belongsToField, refCol string) error {
 	// 子表的关联字段（Rel[parentType]）
-	relIdx, err := findFieldOfTypeKind(childType, belongsToField, relKind)
+	relPath, err := findFieldOfTypeKind(childType, belongsToField, relKind)
 	if err != nil {
 		return err
 	}
 	// 子表的外键列字段（Col）
-	fkIdx, err := findColumnField(childType, fkCol)
+	fkPath, err := findColumnField(childType, fkCol)
 	if err != nil {
 		return err
 	}
 	// 引用表主键列字段（Col）
-	refIdx, err := findColumnField(parentType, refCol)
+	refPath, err := findColumnField(parentType, refCol)
 	if err != nil {
 		return err
 	}
-	relPicker := makePicker(childType, relIdx)
-	fkPicker := makePicker(childType, fkIdx)
-	refPicker := makePicker(parentType, refIdx)
-	relation.BelongsTo(relPicker, fkPicker, refPicker)
+	relation.BelongsTo(makePicker(childType, relPath), makePicker(childType, fkPath), makePicker(parentType, refPath))
 	return nil
 }
 
 // tryRegisterHasMany 合成 picker 调 relation.HasMany。
 // 字段约定：父表上有 RelMany[子表类型] 字段（名为 hasManyField）；FK 列在子表。
 func tryRegisterHasMany(parentType, childType reflect.Type, fkCol, hasManyField, refCol string) error {
-	relIdx, err := findFieldOfTypeKind(parentType, hasManyField, relManyKind)
+	relPath, err := findFieldOfTypeKind(parentType, hasManyField, relManyKind)
 	if err != nil {
 		return err
 	}
-	fkIdx, err := findColumnField(childType, fkCol)
+	fkPath, err := findColumnField(childType, fkCol)
 	if err != nil {
 		return err
 	}
-	refIdx, err := findColumnField(parentType, refCol)
+	refPath, err := findColumnField(parentType, refCol)
 	if err != nil {
 		return err
 	}
-	relPicker := makePicker(parentType, relIdx)
-	fkPicker := makePicker(childType, fkIdx)
-	refPicker := makePicker(parentType, refIdx)
-	relation.HasMany(relPicker, fkPicker, refPicker)
+	relation.HasMany(makePicker(parentType, relPath), makePicker(childType, fkPath), makePicker(parentType, refPath))
 	return nil
+}
+
+// modelMetaOf 取模型的字段元数据：已注册用注册元数据，否则现场分析（不写注册表）。
+func modelMetaOf(typ reflect.Type) (*meta.ModelMeta, error) {
+	if tab := meta.Lookup(typ); tab != nil {
+		return tab.ModelMeta(), nil
+	}
+	return meta.AnalyzeType(typ)
 }
 
 // fieldKind 标识目标字段的描述符类型。
@@ -143,42 +145,36 @@ const (
 )
 
 // findFieldOfTypeKind 按名找字段并验证类型前缀（col.Col[/rel.Rel[/rel.RelMany[）。
-func findFieldOfTypeKind(typ reflect.Type, name string, kind autoFieldKind) (int, error) {
-	for i := 0; i < typ.NumField(); i++ {
-		f := typ.Field(i)
-		if f.Name != name {
-			continue
-		}
-		if !fieldMatchesKind(f.Type, kind) {
-			return 0, fmt.Errorf("field %q on %s has type %s, expected %s",
-				name, typ.String(), f.Type.String(), kindName(kind))
-		}
-		return i, nil
+// 返回字段的访问路径（字段可以声明在嵌入结构体里）。
+func findFieldOfTypeKind(typ reflect.Type, name string, kind autoFieldKind) ([]int, error) {
+	m, err := modelMetaOf(typ)
+	if err != nil {
+		return nil, err
 	}
-	return 0, fmt.Errorf("field %q not found on %s (expected %s)",
-		name, typ.String(), kindName(kind))
+	fm := m.FieldByName(name)
+	if fm == nil {
+		return nil, fmt.Errorf("field %q not found on %s (expected %s)",
+			name, typ.String(), kindName(kind))
+	}
+	if !fieldMatchesKind(typ.FieldByIndex(fm.IndexPath).Type, kind) {
+		return nil, fmt.Errorf("field %q on %s has type %s, expected %s",
+			name, typ.String(), typ.FieldByIndex(fm.IndexPath).Type.String(), kindName(kind))
+	}
+	return fm.IndexPath, nil
 }
 
-// findColumnField 按列名（db tag 或蛇形字段名）找 Col 字段索引。
-func findColumnField(typ reflect.Type, col string) (int, error) {
-	for i := 0; i < typ.NumField(); i++ {
-		f := typ.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		// db tag 优先
-		tagCol := f.Tag.Get("db")
-		if tagCol != "" && tagCol != "pk" && tagCol == col {
-			if fieldMatchesKind(f.Type, colKind) {
-				return i, nil
-			}
-		}
-		// 蛇形字段名匹配（用 meta.Snake 保证与列名约定一致：DeptID → dept_id）
-		if meta.Snake(f.Name) == col && fieldMatchesKind(f.Type, colKind) {
-			return i, nil
-		}
+// findColumnField 按列名（db tag 或蛇形字段名）找 Col 字段的访问路径。
+// 列名解析与 Register 走同一套元数据：db:"user_id,pk" 这类带选项的 tag、嵌入结构体里的列都能对上。
+func findColumnField(typ reflect.Type, col string) ([]int, error) {
+	m, err := modelMetaOf(typ)
+	if err != nil {
+		return nil, err
 	}
-	return 0, fmt.Errorf("column field for %q not found on %s", col, typ.String())
+	fm := m.FieldByColumn(col)
+	if fm == nil || !fieldMatchesKind(typ.FieldByIndex(fm.IndexPath).Type, colKind) {
+		return nil, fmt.Errorf("column field for %q not found on %s", col, typ.String())
+	}
+	return fm.IndexPath, nil
 }
 
 // fieldMatchesKind 按类型字符串前缀判断（避免导入 col/rel 造成循环依赖）。
@@ -207,18 +203,18 @@ func kindName(k autoFieldKind) string {
 	return "unknown"
 }
 
-// makePicker 用 reflect.MakeFunc 合成 func(*T) any，返回指向第 idx 字段的指针。
-// relation.resolveField 会调它拿字段指针、再反射定位字段索引。
-// 注意：picker 第一参数类型必须是 reflect.PointerTo(ownerType)，否则 resolveField 的
-// Kind==Ptr 校验会失败。
-func makePicker(ownerType reflect.Type, fieldIdx int) any {
+// makePicker 用 reflect.MakeFunc 合成 func(*T) any，返回指向 path 所指字段的指针。
+// relation.resolveField 会调它拿字段指针、再反射定位字段路径。
+// picker 第一参数类型必须是 reflect.PointerTo(ownerType)，否则 resolveField 的 Kind==Ptr 校验会失败。
+func makePicker(ownerType reflect.Type, path []int) any {
 	ptrType := reflect.PointerTo(ownerType)
 	fnType := reflect.FuncOf([]reflect.Type{ptrType}, []reflect.Type{reflect.TypeOf((*any)(nil)).Elem()}, false)
 	impl := func(args []reflect.Value) []reflect.Value {
-		owner := args[0]
-		// owner 是 *T；取元素后取字段地址
-		fieldPtr := owner.Elem().Field(fieldIdx).Addr()
-		return []reflect.Value{fieldPtr}
+		field := args[0].Elem() // *T → T
+		for _, idx := range path {
+			field = field.Field(idx)
+		}
+		return []reflect.Value{field.Addr()}
 	}
 	return reflect.MakeFunc(fnType, impl).Interface()
 }

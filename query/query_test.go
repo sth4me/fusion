@@ -227,7 +227,8 @@ func TestCountPreservesJoin(t *testing.T) {
 		Where(u.Age.Gt(18)).
 		Count(context.Background())
 
-	for _, want := range []string{"COUNT(*)", `INNER JOIN "q_depts" AS "d"`, `WHERE` + ` "age" > $1`} {
+	// 有 JOIN 时主表即使没起别名也用表名限定列引用（避免与连接表同名列歧义）
+	for _, want := range []string{"COUNT(*)", `INNER JOIN "q_depts" AS "d"`, `WHERE "q_users"."age" > $1`} {
 		if !strings.Contains(fe.lastSQL, want) {
 			t.Errorf("Count SQL missing %q\n got: %q", want, fe.lastSQL)
 		}

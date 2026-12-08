@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,28 +86,22 @@ func TestNotBetween(t *testing.T) {
 	}
 }
 
-// TestForUpdate FOR UPDATE（SQL 生成验证）
+// TestForUpdate FOR UPDATE：SQL 生成正确；SQLite 不支持行锁，执行前就给出明确错误
+// （以前是把带 FOR UPDATE 的语句发给 SQLite，拿回一句语法错误）。
 func TestForUpdate(t *testing.T) {
 	wrapped, raw := setupRemainingDB(t)
 	defer raw.Close()
 	Users := fusion.Register[RUser]("rusers")
 
-	// 验证 ForUpdate 设置了 lockClause（通过 builder 直接验证）
-	// SQLite 不真正支持 FOR UPDATE，但 SQL 生成应正确
-	tab := fusion.Register[RUser]("rusers")
-	_ = tab
-	// 用 QueryHook 捕获 SQL
-	var capturedSQL string
-	unreg := fusion.AddQueryHook(func(ctx context.Context, info fusion.QueryInfo) error {
-		capturedSQL = info.SQL
-		return nil
-	})
-	defer unreg()
+	q := fusion.From(Users, wrapped).ForUpdate().Where(Users.Proto.ID.Eq(1))
+	sqlStr, _ := q.SubquerySQL()
+	if !strings.Contains(sqlStr, "FOR UPDATE") {
+		t.Errorf("SQL should contain FOR UPDATE: %q", sqlStr)
+	}
 
-	// SQLite 不支持 FOR UPDATE，会报错，但 SQL 已生成并记录
-	_, _ = fusion.From(Users, wrapped).ForUpdate().Where(Users.Proto.ID.Eq(1)).All(context.Background())
-	if !contains(capturedSQL, "FOR UPDATE") {
-		t.Errorf("SQL should contain FOR UPDATE: %q", capturedSQL)
+	_, err := q.All(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "SQLite 不支持 FOR UPDATE") {
+		t.Errorf("SQLite should reject FOR UPDATE with a clear error, got %v", err)
 	}
 }
 
