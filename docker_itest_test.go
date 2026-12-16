@@ -7,11 +7,15 @@
 //  2. 一次性容器：未设 DSN 且本机有 Docker 时，按需启动一个用完即删的容器。
 //  3. 都没有：所有用例 t.Skip。
 //
+// Docker 在、容器却起不来（镜像拉不下来、挂载点不对……）时用例直接失败并说明原因，不会悄悄跳过——
+// 否则实库回归一条都没跑，结果却显示通过。
+//
 // 一次性容器不占用本机固定端口：
 //   - 端口发布到回环地址的临时端口（docker -p 127.0.0.1::5432），由 Docker 挑选空闲端口，
 //     不会抢占 5432/3306，也不会与本机已在运行的容器/服务冲突；实际端口通过 docker port 读取。
 //   - 镜像优先用本机已有的（TEST_PG_IMAGE / TEST_MYSQL_IMAGE 可指定），都没有才拉取默认镜像。
-//   - 数据目录挂 tmpfs，不落盘、不留匿名卷；带内存/CPU 上限，不与其它容器抢资源。
+//   - 数据目录挂 tmpfs（挂载点跟随镜像声明的卷，PostgreSQL 17 与 18 的路径不同），不落盘、不留匿名卷；
+//     带内存/CPU 上限，不与其它容器抢资源。
 //   - 每个测试进程按需启动一次，TestMain 退出（含 Ctrl-C）时删除。设 FUSION_ITEST_KEEP=1 可保留现场。
 //
 // 若进程被强杀留下孤儿容器：docker rm -f $(docker ps -aq --filter label=fusion-itest=1)
@@ -145,7 +149,9 @@ func itestDSN(t *testing.T, sp itestSpec) string {
 
 	srv.once.Do(func() { itestStart(sp, srv) })
 	if srv.err != nil {
-		t.Skipf("start %s container: %v (set %s to use an existing server)", sp.kind, srv.err, sp.envDSN)
+		// Docker 在、容器却起不来（镜像拉不下来、挂载点不对……）是测试环境坏了：让整轮失败并说明原因，
+		// 不能悄悄跳过——否则实库回归全部没跑，结果却显示通过。没有 Docker 才跳过（上面）。
+		t.Fatalf("start %s container: %v (set %s to use an existing server)", sp.kind, srv.err, sp.envDSN)
 	}
 	return srv.dsn
 }
@@ -181,7 +187,7 @@ func itestStart(sp itestSpec, srv *itestServer) {
 		// 回环地址 + 临时端口：主机端口留空由 Docker 分配，不占用固定端口。
 		"-p", "127.0.0.1::" + sp.containerPort,
 	}
-	for _, t := range sp.tmpfs {
+	for _, t := range itestTmpfs(sp, image) {
 		args = append(args, "--tmpfs", t)
 	}
 	for _, e := range sp.env {
@@ -221,6 +227,47 @@ func itestPickImage(sp itestSpec) string {
 		}
 	}
 	return sp.defaultImage
+}
+
+// itestTmpfs 返回数据目录的 tmpfs 挂载参数。挂载点以镜像自己声明的卷为准：
+// PostgreSQL 18 起镜像的卷从 /var/lib/postgresql/data 改成了 /var/lib/postgresql（数据放进它的子目录），
+// 仍按旧路径挂载时容器直接退出、不发布端口。spec 里的路径与镜像一致时照用；不一致就挂到镜像声明的卷上。
+func itestTmpfs(sp itestSpec, image string) []string {
+	vols := imageVolumes(image)
+	for _, v := range sp.tmpfs {
+		for _, vol := range vols {
+			if strings.TrimRight(v, "/") == strings.TrimRight(vol, "/") {
+				return sp.tmpfs
+			}
+		}
+	}
+	if len(vols) == 0 {
+		return sp.tmpfs
+	}
+	opts := "rw"
+	if i := strings.IndexByte(sp.tmpfs[0], ':'); i >= 0 {
+		opts = sp.tmpfs[0][i+1:]
+	}
+	out := make([]string, 0, len(vols))
+	for _, vol := range vols {
+		out = append(out, vol+":"+opts)
+	}
+	return out
+}
+
+// imageVolumes 返回镜像声明的卷路径（docker image inspect 的 Config.Volumes），拿不到时返回空。
+func imageVolumes(image string) []string {
+	out, err := dockerCmd(30*time.Second, "image", "inspect", image, "--format", "{{range $k, $v := .Config.Volumes}}{{$k}}\n{{end}}")
+	if err != nil {
+		return nil
+	}
+	var vols []string
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			vols = append(vols, line)
+		}
+	}
+	return vols
 }
 
 // itestHostPort 读取 Docker 为容器端口分配的实际主机端口。

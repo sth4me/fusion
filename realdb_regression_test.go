@@ -217,6 +217,7 @@ var realScenarios = []struct {
 	{"SetExprAtomicDecrement", realSetExprAtomicDecrement},
 	{"RawDBTransactionAware", realRawDBTransactionAware},
 	{"TypedUpsertCounter", realTypedUpsertCounter},
+	{"ScalarExpressions", realScalarExpressions},
 }
 
 func TestRealPG_Common(t *testing.T) {
