@@ -246,6 +246,18 @@ func (q *Query[T]) ForUpdateNoWait() *Query[T] {
 	return q
 }
 
+// ForUpdateSkipLocked 加 FOR UPDATE SKIP LOCKED：已经被别的事务锁住的行直接跳过，不等待。
+// 典型用途是从队列里认领一条——多个 worker 并发执行同一条 LIMIT 1 的查询，各拿到不同的行：
+//
+//	fusion.From(Jobs, db).Where(Jobs.Proto.Owner.IsNull()).
+//	    OrderBy(Jobs.Proto.CreatedAt.Asc()).Limit(1).ForUpdateSkipLocked().One(ctx)
+//
+// PostgreSQL 8.1+ / MySQL 8.0+ / MariaDB 10.6+。SQLite 没有行锁，执行时返回错误。
+func (q *Query[T]) ForUpdateSkipLocked() *Query[T] {
+	q.lockClause = "FOR UPDATE SKIP LOCKED"
+	return q
+}
+
 // As 设置主表别名（仅存到 Query 实例，render 时由 builder 用 表名→别名 映射替换）。
 // 不修改全局 Proto，并发安全。Join/聚合场景需要 As 才能在 SQL 输出表别名。
 func (q *Query[T]) As(alias string) *Query[T] {

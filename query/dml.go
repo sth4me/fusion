@@ -756,63 +756,17 @@ func (i *Inserter[T]) backfillLastInsertID(res sql.Result, cols []string, target
 
 // reload 按主键回读整行并覆盖 target 的全部列（没有 RETURNING 的方言实现 ReturnAll 用）。
 func (i *Inserter[T]) reload(ctx context.Context, target *T) error {
-	m := i.table.Meta
-	pkCols := m.PrimaryKeyColumns()
-	if len(pkCols) == 0 {
-		return fmt.Errorf("fusion: ReturnAll: 模型 %s 没有主键，插入后无法回读", m.Type)
-	}
-	byCol := map[string]any{}
-	for _, e := range m.CollectFields(target) {
-		v, err := e.Valuer.SQLValue()
-		if err != nil {
-			return fmt.Errorf("fusion: ReturnAll: field %s: %w", e.Column, err)
-		}
-		byCol[e.Column] = v
-	}
-	cols := allColumnNames(m)
-	quoted := make([]string, len(cols))
-	for k, c := range cols {
-		quoted[k] = i.d.QuoteIdent(c)
-	}
-	conds := make([]string, len(pkCols))
-	args := make([]any, len(pkCols))
-	for k, pk := range pkCols {
-		if byCol[pk] == nil {
-			return fmt.Errorf("fusion: ReturnAll: 插入后 target 的主键 %s 仍为 NULL，无法回读"+
-				"（MySQL 没有 RETURNING，插入后要按主键回读；请提供主键，或确认它是自增列）", pk)
-		}
-		conds[k] = i.d.QuoteIdent(pk) + " = " + i.d.Placeholder(k+1)
-		args[k] = byCol[pk]
-	}
-	sqlStr := "SELECT " + strings.Join(quoted, ", ") + " FROM " + i.d.QuoteTable(m.Table) +
-		" WHERE " + strings.Join(conds, " AND ")
-	l := beginLog(ctx, i.execer, "SELECT", sqlStr, args)
-	rows, err := i.execer.QueryContext(l.ctx, sqlStr, args...)
-	if err != nil {
-		l.done(0, err)
-		return fmt.Errorf("fusion: ReturnAll: %w (sql=%s)", err, sqlStr)
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		err = rows.Err()
-		if err == nil {
-			err = fmt.Errorf("刚插入的行按主键回读不到 (sql=%s)", sqlStr)
-		}
-		l.done(0, err)
-		return fmt.Errorf("fusion: ReturnAll: %v", err)
-	}
-	if err := rows.Scan(i.scanDests(target, cols)...); err != nil {
-		l.done(0, err)
-		return fmt.Errorf("fusion: ReturnAll: %w", err)
-	}
-	l.done(1, nil)
-	return nil
+	return reloadByPK(ctx, i.execer, i.d, i.table.Meta, target)
 }
 
-// scanDests 构造与 cols 一一对应的扫描目标（rows.Scan 用）。
-// 模型里没有的列用丢弃占位，保证位置对齐。
+// scanDests 构造与 cols 一一对应的扫描目标（rows.Scan 用），写进 target。
 func (i *Inserter[T]) scanDests(target *T, cols []string) []any {
-	m := i.table.Meta
+	return scanDests(i.table.Meta, target, cols)
+}
+
+// scanDests 构造与 cols 一一对应的扫描目标（rows.Scan 用），写进 target。
+// 回填只覆盖字段的值，不改变 set 标志（见 DESIGN「脏标志语义」）。
+func scanDests[T any](m *meta.ModelMeta, target *T, cols []string) []any {
 	rv := reflectValueElem(target)
 	dest := make([]any, len(cols))
 	for k, c := range cols {
@@ -825,6 +779,88 @@ func (i *Inserter[T]) scanDests(target *T, cols []string) []any {
 		dest[k] = meta.FieldByPath(rv, fm.IndexPath).Addr().Interface()
 	}
 	return dest
+}
+
+// reloadByPK 按 target 上的主键回读整行并覆盖 target 的全部列。
+// 没有 RETURNING 的数据库（MySQL）用它实现插入 / 更新后的整行回填；回填只写值，不改变 set 标志。
+// 不加软删除过滤：要回读的就是刚写入的那一行（哪怕是 Unscoped 更新过的已软删除的行）。
+func reloadByPK[T any](ctx context.Context, execer queryExecer, d dialect.Dialect, m *meta.ModelMeta, target *T) error {
+	pkCols := m.PrimaryKeyColumns()
+	if len(pkCols) == 0 {
+		return fmt.Errorf("fusion: ReturnAll: 模型 %s 没有主键，无法回读（没有 RETURNING 的数据库靠按主键回读来回填）", m.Type)
+	}
+	byCol := map[string]any{}
+	for _, e := range m.CollectFields(target) {
+		v, err := e.Valuer.SQLValue()
+		if err != nil {
+			return fmt.Errorf("fusion: ReturnAll: field %s: %w", e.Column, err)
+		}
+		byCol[e.Column] = v
+	}
+	cols := allColumnNames(m)
+	quoted := make([]string, len(cols))
+	for k, c := range cols {
+		quoted[k] = d.QuoteIdent(c)
+	}
+	conds := make([]string, len(pkCols))
+	args := make([]any, len(pkCols))
+	for k, pk := range pkCols {
+		if byCol[pk] == nil {
+			return fmt.Errorf("fusion: ReturnAll: target 的主键 %s 为 NULL，无法回读"+
+				"（数据库没有 RETURNING，要按主键回读；请提供主键，或确认它是自增列）", pk)
+		}
+		conds[k] = d.QuoteIdent(pk) + " = " + d.Placeholder(k+1)
+		args[k] = byCol[pk]
+	}
+	sqlStr := "SELECT " + strings.Join(quoted, ", ") + " FROM " + d.QuoteTable(m.Table) +
+		" WHERE " + strings.Join(conds, " AND ")
+	l := beginLog(ctx, execer, "SELECT", sqlStr, args)
+	rows, err := execer.QueryContext(l.ctx, sqlStr, args...)
+	if err != nil {
+		l.done(0, err)
+		return fmt.Errorf("fusion: ReturnAll: %w (sql=%s)", err, sqlStr)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		err = rows.Err()
+		if err == nil {
+			err = fmt.Errorf("刚写入的行按主键回读不到 (sql=%s)", sqlStr)
+		}
+		l.done(0, err)
+		return fmt.Errorf("fusion: ReturnAll: %v", err)
+	}
+	if err := rows.Scan(scanDests(m, target, cols)...); err != nil {
+		l.done(0, err)
+		return fmt.Errorf("fusion: ReturnAll: %w", err)
+	}
+	l.done(1, nil)
+	return nil
+}
+
+// eachReturningRow 执行一条带 RETURNING 的写语句，把返回的每一行交给 handle（scan 是这一行的
+// rows.Scan）。返回的行数就是受影响的行数。用于 PostgreSQL / SQLite 的 UPDATE / DELETE … RETURNING。
+func eachReturningRow(l *execLog, execer queryExecer, sqlStr string, args []any,
+	handle func(n int64, scan func(dest ...any) error) error) (int64, error) {
+	rows, err := execer.QueryContext(l.ctx, sqlStr, args...)
+	if err != nil {
+		l.done(0, err)
+		return 0, fmt.Errorf("fusion: %s: %w (sql=%s)", l.op, err, sqlStr)
+	}
+	defer rows.Close()
+	var n int64
+	for rows.Next() {
+		if err := handle(n, rows.Scan); err != nil {
+			l.done(n, err)
+			return n, fmt.Errorf("fusion: %s: %w (sql=%s)", l.op, err, sqlStr)
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		l.done(n, err)
+		return n, fmt.Errorf("fusion: %s: %w (sql=%s)", l.op, err, sqlStr)
+	}
+	l.done(n, nil)
+	return n, nil
 }
 
 // ------------------------------------------------------------------
@@ -846,6 +882,9 @@ type Updater[T any] struct {
 	// expectAffected >0 时校验受影响行数必须等于该值（乐观锁用：WHERE version=? 冲突时
 	// rows=0，默认静默成功会掩盖并发冲突；设 1 则 rows≠1 报错）。0=不校验（默认兼容）。
 	expectAffected int
+
+	// returnAll 为 true 时更新后把数据库里的整行回填进 target（见 ReturnAll）。
+	returnAll bool
 
 	// err 是构造期就确定会失败的原因，执行时返回。
 	err error
@@ -882,6 +921,35 @@ func (u *Updater[T]) Unscoped() *Updater[T] {
 func (u *Updater[T]) ExpectAffected(n int) *Updater[T] {
 	u.expectAffected = n
 	return u
+}
+
+// ReturnAll 更新后把数据库里的整行回填进 target：SetExpr 算出来的新值、默认值、触发器维护的字段等。
+// 回填只写值，不改变 set 标志：调用方 Set 过的字段之后仍参与局部更新。
+//
+//   - PostgreSQL / SQLite：UPDATE … RETURNING <全部列>，一条语句完成，读到的就是这次更新写入的值。
+//   - MySQL（没有 RETURNING）：更新后按主键回读，要求 target 上有主键。
+//
+// 用于按主键（或其它能定位到一行的条件）更新单行；更新了多行时返回 error——
+// 需要拿到所有被更新的行请用 ExecReturning。
+func (u *Updater[T]) ReturnAll() *Updater[T] {
+	u.returnAll = true
+	return u
+}
+
+// ExecReturning 执行 UPDATE 并返回所有被更新的行（PostgreSQL / SQLite 的 UPDATE … RETURNING）。
+// 典型用途：原子扣减后拿到新余额、批量改状态后知道到底改了哪些行。
+// MySQL 没有 RETURNING，调用直接返回 error（不发出语句）；按主键更新单行时可以用 ReturnAll()。
+func (u *Updater[T]) ExecReturning(ctx context.Context) ([]T, error) {
+	if u.err != nil {
+		return nil, u.err
+	}
+	if !u.d.SupportsReturning() {
+		return nil, errors.New("fusion: MySQL 不支持 UPDATE … RETURNING；需要更新后的值请按主键更新单行并用 ReturnAll()，" +
+			"或在事务里更新后再查一次")
+	}
+	var out []T
+	_, err := u.exec(ctx, &out)
+	return out, err
 }
 
 // SetExpr 追加一条“列 = 表达式”的赋值，和 Set 过的字段一起写进 SET 子句（排在它们之后）。
@@ -970,6 +1038,11 @@ func (u *Updater[T]) Exec(ctx context.Context) error {
 // ExecRows 同 Exec，并返回数据库报告的受影响行数（MySQL 默认是“实际变化的行数”，
 // 见 ErrExpectAffectedMismatch 的说明）。
 func (u *Updater[T]) ExecRows(ctx context.Context) (int64, error) {
+	return u.exec(ctx, nil)
+}
+
+// exec 是 ExecRows / ExecReturning 的共同实现：collect 非空时把被更新的每一行收集进去。
+func (u *Updater[T]) exec(ctx context.Context, collect *[]T) (int64, error) {
 	if u.err != nil {
 		return 0, u.err
 	}
@@ -1023,20 +1096,56 @@ func (u *Updater[T]) ExecRows(ctx context.Context) (int64, error) {
 		where = where.And(builder.SoftDeleteFilter(m))
 	}
 
-	sqlStr, args := builder.BuildUPDATE(m, builder.UpdateQuery{
-		SetCols:  cols,
-		SetExprs: u.setExprs,
-		Where:    where,
-	}, vals, u.d)
-	l := beginLog(ctx, u.execer, "UPDATE", sqlStr, args)
-	res, err := u.execer.ExecContext(l.ctx, sqlStr, args...)
-	var n int64
-	if err == nil && res != nil {
-		n, _ = res.RowsAffected()
+	// 需要把更新后的行拿回来：有 RETURNING 的方言直接在语句上加 RETURNING；
+	// 没有 RETURNING 的 MySQL 只能更新后按主键回读（回填进 target 这一种）。
+	uq := builder.UpdateQuery{SetCols: cols, SetExprs: u.setExprs, Where: where}
+	useReturning := (collect != nil || u.returnAll) && u.d.SupportsReturning()
+	if useReturning {
+		uq.ReturningCols = allColumnNames(m)
 	}
-	l.done(n, err)
-	if err != nil {
-		return 0, fmt.Errorf("fusion: update: %w (sql=%s)", err, sqlStr)
+	sqlStr, args := builder.BuildUPDATE(m, uq, vals, u.d)
+	// MySQL 的 ReturnAll 要靠主键回读：主键是零值时回读注定失败，赶在发出 UPDATE 之前报错。
+	if u.returnAll && !useReturning {
+		if err := requireTargetPK(m, u.target); err != nil {
+			return 0, err
+		}
+	}
+	l := beginLog(ctx, u.execer, "UPDATE", sqlStr, args)
+
+	var n int64
+	if useReturning {
+		var err error
+		n, err = eachReturningRow(l, u.execer, sqlStr, args, func(k int64, scan func(dest ...any) error) error {
+			if collect != nil {
+				row := new(T)
+				if err := scan(scanDests(m, row, uq.ReturningCols)...); err != nil {
+					return err
+				}
+				*collect = append(*collect, *row)
+				return nil
+			}
+			if k > 0 {
+				return fmt.Errorf("更新了多行，ReturnAll 只回填 target 这一行；需要所有被更新的行请用 ExecReturning")
+			}
+			return scan(scanDests(m, u.target, uq.ReturningCols)...)
+		})
+		if err != nil {
+			return n, err
+		}
+	} else {
+		res, err := u.execer.ExecContext(l.ctx, sqlStr, args...)
+		if err == nil && res != nil {
+			n, _ = res.RowsAffected()
+		}
+		l.done(n, err)
+		if err != nil {
+			return 0, fmt.Errorf("fusion: update: %w (sql=%s)", err, sqlStr)
+		}
+		if u.returnAll {
+			if err := reloadByPK(ctx, u.execer, u.d, m, u.target); err != nil {
+				return n, err
+			}
+		}
 	}
 	// ExpectAffected 校验：受影响行数不符 = 并发冲突（乐观锁 version 被别的事务改动）
 	if u.expectAffected > 0 && n != int64(u.expectAffected) {
@@ -1051,6 +1160,27 @@ func (u *Updater[T]) ExecRows(ctx context.Context) (int64, error) {
 }
 
 // isPrimaryKey 判断列名是否为主键列（复合主键时多个列都算）。
+// requireTargetPK 检查 target 上带着非零的主键：没有 RETURNING 的数据库靠它回读整行。
+func requireTargetPK(m *meta.ModelMeta, target any) error {
+	if len(m.PrimaryKeyColumns()) == 0 {
+		return fmt.Errorf("fusion: 模型 %s 没有主键：数据库没有 RETURNING，ReturnAll 要按主键回读更新后的整行", m.Type)
+	}
+	for _, e := range m.CollectFields(target) {
+		if !isPrimaryKey(m, e.Column) {
+			continue
+		}
+		v, err := e.Valuer.SQLValue()
+		if err != nil {
+			return fmt.Errorf("fusion: field %s: %w", e.Column, err)
+		}
+		if v == nil || isZeroValue(v) {
+			return fmt.Errorf("fusion: MySQL 没有 RETURNING，ReturnAll() 更新后按主键回读，但 target 的主键 %s 是零值（%v）；"+
+				"请用带主键的对象（从库里读出来的，或手工 Set 主键），或改用 ExecRows", e.Column, v)
+		}
+	}
+	return nil
+}
+
 func isPrimaryKey(m *meta.ModelMeta, col string) bool {
 	for _, f := range m.Fields {
 		if f.IsPrimaryKey && f.Column == col {
@@ -1180,6 +1310,28 @@ func (d *Deleter[T]) Exec(ctx context.Context) error {
 
 // ExecRows 同 Exec，并返回受影响行数（软删除时是被标记删除的行数）。
 func (d *Deleter[T]) ExecRows(ctx context.Context) (int64, error) {
+	return d.exec(ctx, nil)
+}
+
+// ExecReturning 执行删除并返回被删除的行（PostgreSQL / SQLite 的 DELETE … RETURNING）。
+// 软删除模型返回的是被标记删除的行（带标记之后的状态）。典型用途：弹出待处理队列里的行、
+// 清理过期数据时把原行留下来做审计。
+// MySQL 没有 RETURNING，调用直接返回 error（不发出语句）。
+func (d *Deleter[T]) ExecReturning(ctx context.Context) ([]T, error) {
+	if d.err != nil {
+		return nil, d.err
+	}
+	if !d.d.SupportsReturning() {
+		return nil, errors.New("fusion: MySQL 不支持 DELETE … RETURNING；需要被删除的行请在删除前先查出来" +
+			"（并发场景包在事务里用 ForUpdate 锁住再删）")
+	}
+	var out []T
+	_, err := d.exec(ctx, &out)
+	return out, err
+}
+
+// exec 是 ExecRows / ExecReturning 的共同实现：collect 非空时把被删除的每一行收集进去。
+func (d *Deleter[T]) exec(ctx context.Context, collect *[]T) (int64, error) {
 	if d.err != nil {
 		return 0, d.err
 	}
@@ -1197,28 +1349,50 @@ func (d *Deleter[T]) ExecRows(ctx context.Context) (int64, error) {
 	var sqlStr string
 	var args []any
 	op := "DELETE"
+	// collect 非空：带 RETURNING 执行，把被删除的行回读出来（能走到这里说明方言支持）
+	retCols := allColumnNames(m)
 	if sd := m.SoftDeleteColumn(); sd != "" && !d.unscoped {
 		// 软删除：UPDATE SET deleted_at = now() WHERE ... AND deleted_at IS NULL
 		where = where.And(builder.SoftDeleteFilter(m))
-		sqlStr, args = builder.BuildUPDATE(m, builder.UpdateQuery{
-			SetCols: []string{sd},
-			Where:   where,
-		}, []any{time.Now()}, d.d)
+		uq := builder.UpdateQuery{SetCols: []string{sd}, Where: where}
+		if collect != nil {
+			uq.ReturningCols = retCols
+		}
+		sqlStr, args = builder.BuildUPDATE(m, uq, []any{time.Now()}, d.d)
 		op = "DELETE(soft)" // 日志标识软删除
 	} else {
 		// 硬删除：DELETE FROM ... WHERE ...
-		sqlStr, args = builder.BuildDELETE(m, builder.DeleteQuery{Where: where}, d.d)
+		dq := builder.DeleteQuery{Where: where}
+		if collect != nil {
+			dq.ReturningCols = retCols
+		}
+		sqlStr, args = builder.BuildDELETE(m, dq, d.d)
 	}
 
 	l := beginLog(ctx, d.execer, op, sqlStr, args)
-	res, err := d.execer.ExecContext(l.ctx, sqlStr, args...)
 	var n int64
-	if err == nil && res != nil {
-		n, _ = res.RowsAffected()
-	}
-	l.done(n, err)
-	if err != nil {
-		return 0, fmt.Errorf("fusion: delete: %w (sql=%s)", err, sqlStr)
+	if collect != nil {
+		var err error
+		n, err = eachReturningRow(l, d.execer, sqlStr, args, func(_ int64, scan func(dest ...any) error) error {
+			row := new(T)
+			if err := scan(scanDests(m, row, retCols)...); err != nil {
+				return err
+			}
+			*collect = append(*collect, *row)
+			return nil
+		})
+		if err != nil {
+			return n, err
+		}
+	} else {
+		res, err := d.execer.ExecContext(l.ctx, sqlStr, args...)
+		if err == nil && res != nil {
+			n, _ = res.RowsAffected()
+		}
+		l.done(n, err)
+		if err != nil {
+			return 0, fmt.Errorf("fusion: delete: %w (sql=%s)", err, sqlStr)
+		}
 	}
 	if d.expectAffected > 0 && n != int64(d.expectAffected) {
 		return n, fmt.Errorf("%w: affected %d, expected %d (sql=%s)", ErrExpectAffectedMismatch, n, d.expectAffected, sqlStr)
