@@ -303,7 +303,18 @@ func (l leafNode) render(_ nodeKind, d Renderer) string {
 	}
 	// 单值比较
 	d.AddParam(l.s.param)
-	return col + " " + l.s.op + " " + d.NextPlaceholder()
+	op := l.s.op
+	if op == "ILIKE" || op == "NOT ILIKE" {
+		// ILIKE 是 PostgreSQL 的关键字；MySQL / SQLite 的 LIKE 本身就不区分大小写，直接用 LIKE。
+		if dn, ok := d.(DialectNamer); ok && (dn.DialectName() == "mysql" || dn.DialectName() == "sqlite") {
+			if op == "ILIKE" {
+				op = "LIKE"
+			} else {
+				op = "NOT LIKE"
+			}
+		}
+	}
+	return col + " " + op + " " + d.NextPlaceholder()
 }
 
 // Render 生成最终的 WHERE 子句 SQL（不含 "WHERE" 关键字）。
@@ -481,9 +492,11 @@ func SkipNonCode(sql string, i int) int {
 // UpsertValue: ON CONFLICT 自定义表达式（累加/算术等）
 // =====================================================================
 
-// UpsertValue 是 UPSERT 冲突时 SET 子句的右值表达式。
-// 与 expr.Expr（WHERE 用）不同：UpsertValue 用于 SET col = <expr>，
-// 支持 EXCLUDED.col / 表.col / 字面量 / 算术组合。
+// UpsertValue 是“值的表达式”：SET col = <expr> 的右值、SELECT 投影、聚合参数、比较的操作数。
+// 与 expr.Expr（布尔表达式，WHERE 用）不同：UpsertValue 是标量，
+// 支持 EXCLUDED.col / 表.col / 字面量 / 算术 / 函数 / CASE / 原始片段。
+//
+// 现在的正式名字是 Scalar（类型别名，见 scalar.go）；UpsertValue 这个名字保留给既有代码。
 //
 // 例：库存累加 stocks.available + excluded.available
 //
@@ -518,27 +531,10 @@ type upRaw struct {
 }
 
 func (v upRaw) RenderUpsert(r Renderer) string {
-	out := v.sql
-	for _, a := range v.args {
-		r.AddParam(a)
-		out = replaceFirst(out, "?", r.NextPlaceholder())
+	if len(v.args) == 0 {
+		return v.sql
 	}
-	return out
-}
-
-// replaceFirst 替换 s 中第一个 old 为 new（用于 ? → $N 的逐个替换）。
-func replaceFirst(s, old, new string) string {
-	idx := -1
-	for i := 0; i+len(old) <= len(s); i++ {
-		if s[i:i+len(old)] == old {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return s
-	}
-	return s[:idx] + new + s[idx+len(old):]
+	return RewritePlaceholders(v.sql, v.args, r)
 }
 
 // upBinary 算术组合（+/-/*//）。
@@ -590,9 +586,24 @@ func OwnCol(c ColumnRef) UpsertValue { return upTableCol{table: c.TableName(), c
 // Literal 字面量值（参数化，防 SQL 注入）。
 func Literal(v any) UpsertValue { return upRaw{sql: "?", args: []any{v}} }
 
-// RawExpr 原始 SQL 表达式（兜底，args 对应 SQL 中的 ? 占位符）。
-// 慎用：优先用 Excluded/Column/Literal/算术组合。
-func RawExpr(sql string, args ...any) UpsertValue { return upRaw{sql: sql, args: args} }
+// RawExpr 原始 SQL 标量表达式（兜底），args 对应 SQL 中的 ? 占位符。
+// 能用在任何 Scalar 能用的地方：SET 右值、SELECT 投影（col.Scalar(v).As("别名")）、聚合参数、比较的两端。
+// 慎用：优先用 Excluded / OwnCol / Literal / Func / Case / Coalesce 组合。
+//
+// 占位符与参数个数必须一致，否则构造时 panic。字符串字面量里的 ? 不是占位符；
+// 片段里写 $1 / $2 时按 PostgreSQL 的位置风格处理（同一个 $1 可以出现多次，? 不再当占位符，
+// 所以 jsonb 的 ? 运算符在这种写法下是安全的）。不传 args 时片段原样输出（同样因此可以写
+// jsonb 的 ? 运算符，如 RawExpr("data->>'k'")、RawPredicate("tags ? 'go'")）。
+//
+// 实参本身是 Scalar 时在占位符处原地渲染成 SQL（不绑定成参数），列引用照常由 fusion 渲染——
+// 没有通用写法的运算只留运算符是原文，操作数仍然是类型化的：
+//
+//	expr.RawExpr("(? AT TIME ZONE ?)::date", expr.OwnCol(Apts.Proto.StartAt), tz)
+//	  → ("apts"."start_at" AT TIME ZONE $1)::date
+func RawExpr(sql string, args ...any) Scalar {
+	checkPlaceholders("RawExpr", sql, args)
+	return upRaw{sql: sql, args: args}
+}
 
 // Add 加法：a + b（自动加括号）。
 func Add(a, b UpsertValue) UpsertValue { return upBinary{op: "+", left: a, right: b} }

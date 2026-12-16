@@ -62,3 +62,16 @@ type LastInsertIDPker interface {
 	// 最前面加上“pk = LAST_INSERT_ID(pk)”；pk 是裸列名。clause 不是更新子句时原样返回。
 	PrependLastInsertID(clause, pk string) string
 }
+
+// ParamTyper 是可选的方言能力：按参数的 Go 值给出 SQL 类型名，供裸参数补显式类型。
+//
+// PostgreSQL 推断不出“周围没有已知类型”的参数的类型，会把整个表达式当成 text：
+// SUM(CASE WHEN status = $1 THEN $2 ELSE $3 END) 报 function sum(text) does not exist，
+// CASE … THEN $1 ELSE $2 END > $3 则变成字符串比较。MySQL / SQLite 的驱动会带上参数类型，没有这个问题。
+// expr 因此只在“函数实参 / CASE 结果全是裸参数”时、且方言实现了本接口时，给这些参数补 CAST(… AS 类型)。
+//
+// Dialect 接口本身不变：不实现它的方言原样输出占位符。目前由 PostgreSQL 实现。
+type ParamTyper interface {
+	// ParamTypeName 返回 v 对应的 SQL 类型名；给不出（字符串、[]byte、时间等推断得对的类型）时返回空串。
+	ParamTypeName(v any) string
+}

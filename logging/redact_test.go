@@ -50,6 +50,11 @@ func TestRedactArgs_QuotedIdentifiers(t *testing.T) {
 	if got[0] != "***" {
 		t.Errorf(`IS NOT DISTINCT FROM: got %v`, got)
 	}
+	// 不区分大小写的 LIKE（Col.ILike）
+	got = redSQL(t, `SELECT 1 FROM "acc" WHERE "acc"."password" NOT ILIKE $1 AND "token" ILIKE $2 AND "id" = $3`, "%x%", "%y%", 1)
+	if got[0] != "***" || got[1] != "***" || got[2] != 1 {
+		t.Errorf(`ILIKE: got %v`, got)
+	}
 
 	// MySQL 风格
 	got = redSQL(t, "UPDATE `acc` SET `password` = ? WHERE `id` = ?", "hunter2", 1)
@@ -63,6 +68,10 @@ func TestRedactArgs_QuotedIdentifiers(t *testing.T) {
 	got = redSQL(t, "SELECT * FROM acc WHERE acc.token <=> ? AND `password` NOT LIKE ?", "tk", "%x%")
 	if got[0] != "***" || got[1] != "***" {
 		t.Errorf("MySQL <=> / NOT LIKE: got %v", got)
+	}
+	got = redSQL(t, "SELECT * FROM acc WHERE password ILIKE ? AND id = ?", "%x%", 1)
+	if got[0] != "***" || got[1] != 1 {
+		t.Errorf("bare identifier ILIKE: got %v", got)
 	}
 }
 

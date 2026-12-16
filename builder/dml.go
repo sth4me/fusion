@@ -157,6 +157,9 @@ type UpdateQuery struct {
 	SetExprs []UpsertSet
 	// Where 是更新条件。
 	Where expr.Expr
+	// ReturningCols 是 RETURNING 子句的列（被更新的每一行回读这些列）。
+	// 方言不支持 RETURNING（MySQL）时不会出现在 SQL 里，由调用方决定怎么兜底。
+	ReturningCols []string
 }
 
 // BuildUPDATE 生成 UPDATE 语句的 (SQL, args)。
@@ -181,12 +184,15 @@ func BuildUPDATE(m *meta.ModelMeta, q UpdateQuery, values []any, d dialect.Diale
 			sql += " WHERE " + where
 		}
 	}
+	sql += returningClause(q.ReturningCols, d)
 	return sql, append(args, r.args...)
 }
 
 // DeleteQuery 描述 DELETE 语句的配置。
 type DeleteQuery struct {
 	Where expr.Expr
+	// ReturningCols 是 RETURNING 子句的列（被删除的每一行回读这些列）。
+	ReturningCols []string
 }
 
 // BuildDELETE 生成 DELETE 语句。
@@ -199,7 +205,16 @@ func BuildDELETE(m *meta.ModelMeta, q DeleteQuery, d dialect.Dialect) (string, [
 			sql += " WHERE " + where
 		}
 	}
+	sql += returningClause(q.ReturningCols, d)
 	return sql, r.args
+}
+
+// returningClause 渲染 " RETURNING col1, col2"；方言不支持 RETURNING 或没有列时返回空串。
+func returningClause(cols []string, d dialect.Dialect) string {
+	if len(cols) == 0 || !d.SupportsReturning() {
+		return ""
+	}
+	return " RETURNING " + quoteList(cols, d)
 }
 
 // quoteList 引用列名列表并用逗号连接。

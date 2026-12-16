@@ -75,6 +75,14 @@ func (r *renderer) DialectName() string { return r.d.Name() }
 
 func (r *renderer) AddParam(v any) { r.args = append(r.args, v) }
 
+// ParamTypeName 实现 expr.ParamTyper：方言能给出类型名时（目前只有 PostgreSQL），裸参数补显式类型。
+func (r *renderer) ParamTypeName(v any) string {
+	if p, ok := r.d.(dialect.ParamTyper); ok {
+		return p.ParamTypeName(v)
+	}
+	return ""
+}
+
 // QuoteCol 引用列引用。输入形如 "表名.列名" 或 "列名"。
 //   - 表名在 aliasMap 中：替换为别名（如 users.name → u.name）
 //   - 限定名是本查询声明的别名（Table.As 视图的列）：按别名输出（如 m.id → "m"."id"）
@@ -318,84 +326,7 @@ func renderCTEs(r *renderer, ctes []CTESpec) string {
 }
 
 // rewritePlaceholdersInto 把 CTE 体的占位符重写为 renderer 的编号，并把对应参数依次 AddParam。
-// 返回重写后的 SQL。
-//
-// 两种占位符风格按 SQL 文本自动识别（跳过字符串字面量与注释）：
-//   - 顺序风格（?）：每个 ? 依出现顺序消费一个实参。
-//   - 位置风格（$N，PostgreSQL）：第 N 个占位符对应第 N 个实参，同一个 $1 可以出现多次。
-//     按出现顺序去消费实参会把第二次出现的 $1 错配给第 2 个实参，所以这里按位置映射，
-//     同一位置的多次出现共用同一个新编号。一旦识别为位置风格，文本里的 ? 不再当作占位符
-//     （在 PostgreSQL 里它是 jsonb 的"键是否存在"运算符）。
+// 占位符风格的识别与位置映射见 expr.RewritePlaceholders。
 func rewritePlaceholdersInto(r *renderer, sqlStr string, args []any) string {
-	var out strings.Builder
-	out.Grow(len(sqlStr))
-	posix := hasPositionalPlaceholder(sqlStr)
-	seen := map[int]string{} // 旧位置 N → 新占位符
-	argIdx := 0
-	i := 0
-	for i < len(sqlStr) {
-		// 跳过字符串字面量/注释（其内的 ?/$N 不是占位符）
-		if next := expr.SkipNonCode(sqlStr, i); next > i {
-			out.WriteString(sqlStr[i:next])
-			i = next
-			continue
-		}
-		ch := sqlStr[i]
-		if ch == '?' && !posix {
-			if argIdx < len(args) {
-				r.AddParam(args[argIdx])
-				argIdx++
-			}
-			out.WriteString(r.NextPlaceholder())
-			i++
-			continue
-		}
-		if ch == '$' && i+1 < len(sqlStr) && sqlStr[i+1] >= '1' && sqlStr[i+1] <= '9' {
-			j := i + 1
-			for j < len(sqlStr) && sqlStr[j] >= '0' && sqlStr[j] <= '9' {
-				j++
-			}
-			ph, ok := seen[idxOf(sqlStr[i+1:j])]
-			if !ok {
-				n := idxOf(sqlStr[i+1 : j])
-				if n >= 1 && n <= len(args) {
-					r.AddParam(args[n-1])
-				}
-				ph = r.NextPlaceholder()
-				seen[n] = ph
-			}
-			out.WriteString(ph)
-			i = j
-			continue
-		}
-		out.WriteByte(ch)
-		i++
-	}
-	return out.String()
-}
-
-// hasPositionalPlaceholder 报告 SQL 代码部分（不含字面量/注释）是否出现 $N 风格占位符。
-func hasPositionalPlaceholder(sqlStr string) bool {
-	for i := 0; i < len(sqlStr); {
-		if next := expr.SkipNonCode(sqlStr, i); next > i {
-			i = next
-			continue
-		}
-		if sqlStr[i] == '$' && i+1 < len(sqlStr) && sqlStr[i+1] >= '1' && sqlStr[i+1] <= '9' {
-			return true
-		}
-		i++
-	}
-	return false
-}
-
-func idxOf(digits string) int {
-	n := 0
-	for i := 0; i < len(digits); i++ {
-		n = n*10 + int(digits[i]-'0')
-		if n > 1<<30 {
-			return 1 << 30
-		}
-	}
-	return n
+	return expr.RewritePlaceholders(sqlStr, args, r)
 }

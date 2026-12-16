@@ -125,11 +125,11 @@ func scanPlaceholders(sqlStr string, from int, initial string, nextArg int) []pl
 	return out
 }
 
-// columnContext 判定标识符 tok（小写、无引号）后面是否紧跟比较/IN/BETWEEN/LIKE/IS：
+// columnContext 判定标识符 tok（小写、无引号）后面是否紧跟比较/IN/BETWEEN/LIKE/ILIKE/IS：
 // 是则它就是接下来占位符的列名，否则返回空串（调用方保持原有上下文）。
 func columnContext(sqlStr string, pos int, tok string) string {
 	k := skipSpace(sqlStr, pos)
-	for _, p := range []string{"=", "<>", "!=", ">=", "<=", "<=>", "like", "not ", "between", "in", "is"} {
+	for _, p := range []string{"=", "<>", "!=", ">=", "<=", "<=>", "like", "ilike", "not ", "between", "in", "is"} {
 		if hasPrefixFold(sqlStr[k:], p) {
 			return tok
 		}
