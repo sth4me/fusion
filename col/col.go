@@ -144,6 +144,13 @@ func (c Col[T]) Like(v T) expr.Expr { return c.compareExpr("LIKE", v) }
 // NotLike 生成不匹配表达式（NOT LIKE）。
 func (c Col[T]) NotLike(v T) expr.Expr { return c.compareExpr("NOT LIKE", v) }
 
+// ILike 生成不区分大小写的模糊匹配：PostgreSQL 用 ILIKE；MySQL / SQLite 的 LIKE 本身就不区分大小写，
+// 渲染成 LIKE。后台列表的关键字搜索（邮箱 / 姓名）用它是跨方言的。
+func (c Col[T]) ILike(v T) expr.Expr { return c.compareExpr("ILIKE", v) }
+
+// NotILike 生成不区分大小写的“不匹配”（NOT ILIKE / NOT LIKE）。
+func (c Col[T]) NotILike(v T) expr.Expr { return c.compareExpr("NOT ILIKE", v) }
+
 // EqDistinct 生成 NULL 安全等于。
 // 与 Eq 不同：当值为 NULL 时，Eq 生成 "col = NULL"（永假），EqDistinct 正确匹配 NULL。
 // 方言感知：PG/SQLite 用 "IS NOT DISTINCT FROM"；MySQL 用 "<=>"。

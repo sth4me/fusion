@@ -478,6 +478,34 @@ func Min[T any](c col.Col[T]) col.SelectItem { return col.Min[T](c) }
 // Max 聚合函数。
 func Max[T any](c col.Col[T]) col.SelectItem { return col.Max[T](c) }
 
+// Scalar 把任意标量表达式作为投影项：列、参数、算术、函数、CASE、带参数的原始片段都可以
+// （表达式类型是 expr.Scalar），须起别名（As）才能让 AllInto 按列名对上字段；
+// 同一个值可以直接用在 GroupBy / OrderBy 里。
+//
+//	day := fusion.Scalar(expr.RawExpr("(? AT TIME ZONE ?)::date", expr.OwnCol(Apts.Proto.StartAt), tz)).As("day")
+//	fusion.From(Apts, db).Select(day, fusion.SumOf(expr.OwnCol(Apts.Proto.Amount)).As("rev")).
+//	    GroupBy(day).OrderBy(day.Asc()).AllInto(ctx, &rows)
+func Scalar(v expr.Scalar) col.SelectItem { return col.Scalar(v) }
+
+// CountDistinct 去重计数 COUNT(DISTINCT col)。
+func CountDistinct[T any](c col.Col[T]) col.SelectItem { return col.CountDistinct[T](c) }
+
+// CountOf 聚合 COUNT(表达式)。没有参数的 COUNT(*) 用 Count[T]()。
+func CountOf(v expr.Scalar) col.SelectItem { return col.CountOf(v) }
+
+// SumOf 聚合 SUM(表达式)：条件求和 / 条件计数把“只统计满足条件的行”写进 CASE，
+// SumOf(expr.Case().When(cond, expr.Literal(1)).Else(expr.Literal(0)))。
+func SumOf(v expr.Scalar) col.SelectItem { return col.SumOf(v) }
+
+// AvgOf 聚合 AVG(表达式)。
+func AvgOf(v expr.Scalar) col.SelectItem { return col.AvgOf(v) }
+
+// MinOf 聚合 MIN(表达式)。
+func MinOf(v expr.Scalar) col.SelectItem { return col.MinOf(v) }
+
+// MaxOf 聚合 MAX(表达式)。
+func MaxOf(v expr.Scalar) col.SelectItem { return col.MaxOf(v) }
+
 // --- 窗口函数（必须配 .Over(partition, order)）---
 // 用法：fusion.RowNumber().Over(nil, []string{"age DESC"}).As("rn")
 //       fusion.Sum(Users.Proto.Salary).Over([]string{"dept_id"}, nil).As("dept_total")
@@ -509,6 +537,21 @@ func Exists(sub SubqueryProvider) expr.Expr { return expr.Exists(sub) }
 
 // NotExists 生成 NOT EXISTS 子查询表达式。
 func NotExists(sub SubqueryProvider) expr.Expr { return expr.NotExists(sub) }
+
+// InSubquery 生成 column IN (子查询) 表达式。column 是稳定的列引用（"表名.列名"，如 "jobs.id"），
+// 子查询只 SELECT 这一列。配合 ForUpdateSkipLocked 可以一条语句认领队列任务（PostgreSQL）：
+//
+//	free := fusion.From(Jobs, db).Select(Jobs.Proto.ID.As("id")).Where(Jobs.Proto.OwnerID.IsNull()).
+//	    OrderBy(Jobs.Proto.ID.Asc()).Limit(1).ForUpdateSkipLocked()
+//	fusion.Update(Jobs, db, &Job{}).Where(fusion.InSubquery("jobs.id", free)).SetExpr(...).ExecReturning(ctx)
+//
+// MySQL 不允许在 UPDATE 的子查询里引用被更新的表（错误 1093），请用“先 SELECT … FOR UPDATE SKIP LOCKED 再 UPDATE”。
+func InSubquery(column string, sub SubqueryProvider) expr.Expr { return expr.InSubquery(column, sub) }
+
+// NotInSubquery 生成 column NOT IN (子查询) 表达式（用法同 InSubquery）。
+func NotInSubquery(column string, sub SubqueryProvider) expr.Expr {
+	return expr.NotInSubquery(column, sub)
+}
 
 // --- 反向迁移：数据库 schema 内省（见 docs） ---
 //

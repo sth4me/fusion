@@ -16,6 +16,23 @@ func (p Postgres) QuoteTable(name string) string { return quoteMaybeSchema(name,
 
 func (Postgres) SupportsReturning() bool { return true }
 
+// ParamTypeName 给整型 / 浮点 / 布尔参数补类型（见 dialect.ParamTyper）；其余类型 PostgreSQL 推断得出，返回空串。
+func (Postgres) ParamTypeName(v any) string {
+	switch v.(type) {
+	case int, int8, int16, int32, uint, uint8, uint16, uint32:
+		return "integer"
+	case int64, uint64:
+		return "bigint"
+	case float32:
+		return "real"
+	case float64:
+		return "double precision"
+	case bool:
+		return "boolean"
+	}
+	return ""
+}
+
 func (Postgres) UpsertOnConflict(conflictCols, updateCols []string) string {
 	out := " ON CONFLICT (" + joinCSV(conflictCols) + ") DO UPDATE SET "
 	sets := make([]string, 0, len(updateCols))
