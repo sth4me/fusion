@@ -11,6 +11,9 @@
 - **写入护栏**：不带条件的 DELETE 被拦截；按主键写入前校验主键；事务只对属于同一个库的语句生效；
   配置错误（拼错的列名、未注册的关联、Valuer 报错）在发 SQL 之前返回 error，不静默置零
 - **类型化 Upsert / 原子增减**：`OnConflictCols(...).DoUpdate(...)`、`SetExpr(col, expr)`、`ReturnAll()`
+- **标量表达式**：`expr.Case` / `Func` / `Coalesce` / `Cast` / 算术 / 列与列比较，用在 SELECT、GROUP BY、
+  HAVING、SET 和 WHERE 的任何位置；`Update` / `Delete` 的 `RETURNING`（`ReturnAll` / `ExecReturning`）、
+  `ForUpdateSkipLocked`；没有通用写法的运算只留一小段 `RawExpr` / `RawPredicate`，操作数仍然是类型化的
 - **反向迁移**：读数据库 schema 构建运行时元数据（`LoadSchema`），**Bind 校验模型漂移**，
   **从外键自动注册关联**（手动优先，无外键也能用）
 - **Engine**：多库场景用 `fusion.New(db, opts...)` 创建独立 Engine（各自方言/logger/事务选项，互不干扰）；
@@ -195,6 +198,36 @@ fusion.Update(Stocks, db, &s).
     SetExpr(Stocks.Proto.Qty, expr.Sub(expr.OwnCol(Stocks.Proto.Qty), expr.Literal(5))).
     ExpectAffected(1).Exec(ctx)   // 库存不足 → 影响 0 行 → 返回 fusion.ErrExpectAffectedMismatch
 
+// ReturnAll（Update）：更新后把整行回填进 target——SetExpr 算出来的新值、触发器维护的字段。
+// PG/SQLite 是一条 UPDATE … RETURNING；MySQL 没有 RETURNING，更新后按主键回读（target 上要带主键）。
+// 用于更新单行；更新了多行时返回 error，要拿到所有被更新的行用 ExecReturning
+u := &User{}
+u.ID.Set(7)
+fusion.Update(Users, db, u).
+    SetExpr(Users.Proto.Status, expr.Case().                                    // CASE 条件赋值
+        When(Users.Proto.Status.Eq("confirmed"), expr.Literal("paid")).
+        Else(expr.OwnCol(Users.Proto.Status))).
+    ReturnAll().ExpectAffected(1).Exec(ctx)                                     // u.Status.Get() == "paid"
+
+// ExecReturning：返回所有被更新的行（PG/SQLite；MySQL 返回 error 且不发语句）
+rows, err := fusion.Update(Orders, db, &Order{}).
+    Where(Orders.Proto.Status.Eq("pending")).
+    SetExpr(Orders.Proto.Status, expr.Literal("expired")).
+    ExecReturning(ctx)
+
+// 条件写在 WHERE 里的原子扣减：够才扣，不够影响 0 行
+n, err := fusion.Update(Templates, db, &Template{}).
+    Where(Templates.Proto.ID.Eq(tplID)).
+    Where(expr.IsNull(expr.OwnCol(Templates.Proto.TotalQuota)).                              // 不限量；或者
+        Or(expr.Lte(expr.Add(expr.OwnCol(Templates.Proto.IssuedCount), expr.Literal(n)),       // 发了 n 张之后不超额
+            expr.OwnCol(Templates.Proto.TotalQuota)))).
+    SetExpr(Templates.Proto.IssuedCount,
+        expr.Add(expr.OwnCol(Templates.Proto.IssuedCount), expr.Literal(n))).
+    ExecRows(ctx)       // 返回 0 → 额度不足，什么都没改；ExpectAffected(1) 同样适用
+
+// Delete 的 RETURNING：拿回被删的行（软删除模型返回的是打上删除标记之后的行）；MySQL 返回 error
+deleted, err := fusion.Delete(Jobs, db).Where(Jobs.Proto.Status.Eq("done")).ExecReturning(ctx)
+
 // Delete：必须带条件
 fusion.Delete(Users, db).Where(Users.Proto.ID.Eq(7)).Exec(ctx)
 fusion.Delete(Users, db).Where(...).Unscoped().Exec(ctx)     // 软删除模型：物理删除
@@ -222,6 +255,9 @@ fusion.Insert(Roles, db, &r).OnConflictCols(Roles.Proto.Code).DoNothing().Exec(c
 三种库都一样。MySQL 靠的是语句里的 `` `id` = LAST_INSERT_ID(`id`) ``（只对整型自增主键追加，主键的值不变），
 所以不受 DSN 里 `clientFoundRows` 开关的影响。MySQL 的 `ExecRows` 对 Upsert 返回的是数据库口径的受影响行数
 （新插入 1、更新了已有行 2、值未变化 0；开了 `clientFoundRows` 时值未变化计 1），不等于行数。
+
+MySQL 上 `Update(...).ReturnAll()` 要求 target 带主键（回读靠它）：主键是零值时在发出 UPDATE **之前**报错，
+不会留下一句已经写出去、却无法回读的更新。`ExecReturning` / `Delete(...).ExecReturning` 在 MySQL 上直接返回 error、不发语句。
 
 ## 关联
 
@@ -288,6 +324,74 @@ fusion.From(Users, db).
 groups, _ := fusion.From(Users, db).GroupBy(Users.Proto.DeptID.GroupBy()).Count(ctx)
 ```
 
+## 标量表达式（CASE / 函数 / 条件聚合）
+
+`expr.Scalar` 是“值”的表达式（历史名字 `expr.UpsertValue`，同一个类型）：列 `expr.OwnCol(col)`、参数
+`expr.Literal(v)`、算术 `expr.Add / Sub / Mul`、函数 `expr.Func`、`expr.Coalesce`、`expr.Cast`、`expr.Case`，
+以及兜底的 `expr.RawExpr`。它能出现在 SQL 里任何“值”的位置：SELECT 投影、GROUP BY / ORDER BY、聚合的参数、
+`SetExpr` / Upsert 的 SET 右值、比较的两端。列引用仍然由 fusion 渲染——起不起别名、怎么加引号都不用管。
+
+```go
+o := Orders.Proto
+
+// 投影 + 分组：聚合的参数是任意表达式；带参数的表达式要参与 GROUP BY / ORDER BY 时起别名（fusion 在这两处按别名引用）
+day := fusion.Scalar(expr.Func("date", expr.OwnCol(o.CreatedAt))).As("day")
+var rows []DayStat  // type DayStat struct { Day string `db:"day"`; Rev int64 `db:"rev"`; Buyers int64 `db:"buyers"` }
+fusion.From(Orders, db).
+    Select(day,
+        fusion.SumOf(expr.Coalesce(expr.OwnCol(o.Amount), expr.Literal(0))).As("rev"),
+        fusion.CountDistinct(o.CustomerID).As("buyers")).     // COUNT(DISTINCT customer_id)
+    GroupBy(day).OrderBy(day.Asc()).
+    AllInto(ctx, &rows)
+
+// 条件聚合（仪表盘）：只统计满足条件的行。跨方言的写法——PostgreSQL 的 FILTER (WHERE …) 只有 PG 有
+paid := fusion.SumOf(expr.Case().When(o.Status.Eq("paid"), expr.OwnCol(o.Amount)).Else(expr.Literal(0)))
+var stats []ShopStat
+fusion.From(Orders, db).
+    Select(o.Shop.As("shop"), paid.As("paid_amount"),
+        fusion.SumOf(expr.Case().When(o.Status.Eq("refunded"), expr.Literal(1)).Else(expr.Literal(0))).As("refund_cnt")).
+    GroupBy(o.Shop.GroupBy()).
+    Having(expr.Gt(expr.Func("SUM", expr.OwnCol(o.Amount)), expr.Literal(1000))).   // HAVING 里比较聚合值
+    OrderBy(paid.Desc()).
+    AllInto(ctx, &stats)
+
+// 标量之间的比较、IS NULL：结果是布尔表达式，可以和列的条件任意 AND / OR / NOT
+fusion.From(Orders, db).Where(
+    o.Status.Eq("paid").And(expr.IsNotNull(expr.OwnCol(o.PaidAt))).And(
+        expr.Gte(expr.Mul(expr.OwnCol(o.Amount), expr.Literal(2)), expr.Literal(2000))),
+).All(ctx)
+
+// 不区分大小写的模糊匹配：PostgreSQL 用 ILIKE；MySQL / SQLite 的 LIKE 本身不区分大小写，渲染成 LIKE
+fusion.From(Users, db).Where(Users.Proto.Email.ILike("%gmail.com")).All(ctx)
+
+// 简单 CASE：CASE status WHEN 'paid' THEN 'done' … ELSE 'other' END
+kind := fusion.Scalar(expr.CaseOf(expr.OwnCol(o.Status)).
+    WhenValue(expr.Literal("paid"), expr.Literal("done")).
+    Else(expr.Literal("other"))).As("kind")
+
+// 原始片段：只把没有通用写法的运算留成原文，操作数仍然是类型化的。
+// 实参是表达式（列）时在占位符处原地渲染，列引用照常由 fusion 渲染；普通值仍然绑定成参数
+tz := "Asia/Shanghai"
+day = fusion.Scalar(expr.RawExpr("(? AT TIME ZONE ?)::date", expr.OwnCol(o.CreatedAt), tz)).As("day")
+// → ("orders"."created_at" AT TIME ZONE $1)::date      （PostgreSQL：按门店时区切天）
+
+// WHERE 里同理：一段原始谓词混着类型化的条件
+fusion.From(Orders, db).Where(expr.RawPredicate("(? AT TIME ZONE ?)::date > (? AT TIME ZONE ?)::date",
+    expr.OwnCol(o.CreatedAt), tz, expr.OwnCol(o.PaidAt), tz)).All(ctx)
+```
+
+原始片段（`RawExpr` / `RawPredicate` / CTE 体）的占位符规则：
+
+- `?` 按出现顺序对应实参；字符串字面量、带引号的标识符、注释里的 `?` 不算。
+- 片段里写了 `$1` / `$2` 就按 PostgreSQL 的位置风格处理：同一个 `$1` 可以出现多次，`?` 不再当占位符
+  （jsonb 的 `?` 运算符因此可以直接写，如 `RawPredicate("tags ? $1", "go")`）。一个片段只能用一种风格。
+- 占位符与实参个数对不上、实参是空表达式 → 构造时 panic，不用等数据库报错。不传实参时片段原样输出。
+- 函数名、CAST 的类型名只接受标识符字符；`Func` / `Cast` / `Coalesce` / `Case` 的参数不合法时同样在构造时 panic。
+
+PostgreSQL 上，函数的实参或 CASE 的结果**全是裸参数**时（`SUM(CASE WHEN … THEN $1 ELSE $2 END)`），fusion 按 Go 值的
+类型给这些参数补 `CAST(… AS integer)`：PostgreSQL 推断不出这类参数的类型，会把整个表达式当成 text
+（`function sum(text) does not exist`）。MySQL / SQLite 的驱动自带参数类型，SQL 保持原样。
+
 ## 子查询
 
 ```go
@@ -296,7 +400,19 @@ subQ := fusion.From(Posts, db).Where(Posts.Proto.UID.EqCol(Users.Proto.ID))
 users, _ := fusion.From(Users, db).
     Where(fusion.Exists(subQ)).
     All(ctx)
+
+// IN 子查询 + SKIP LOCKED：一条语句认领一条队列任务（PostgreSQL）
+// UPDATE "jobs" SET "owner_id" = $1 WHERE "id" IN (SELECT "id" FROM "jobs" WHERE … LIMIT $2 FOR UPDATE SKIP LOCKED) RETURNING …
+free := fusion.From(Jobs, db).Select(Jobs.Proto.ID.As("id")).
+    Where(Jobs.Proto.OwnerID.IsNull()).OrderBy(Jobs.Proto.ID.Asc()).Limit(1).ForUpdateSkipLocked()
+claimed, err := fusion.Update(Jobs, db, &Job{}).
+    Where(fusion.InSubquery("jobs.id", free)).      // 稳定的列引用 "表名.列名"
+    SetExpr(Jobs.Proto.OwnerID, expr.Literal(workerID)).
+    ExpectAffected(1).
+    ExecReturning(ctx)
 ```
+
+MySQL 不允许在 UPDATE 的子查询里引用被更新的表（错误 1093），认领请用「事务」里“先 `SELECT … FOR UPDATE SKIP LOCKED` 再 UPDATE”的写法。
 
 ## 事务
 
@@ -334,6 +450,28 @@ fusion.TxWith(ctx, db,
 )
 // 重试仅针对可重试错误（PG 40P01/40001、MySQL 1213/1205 等）；fn 必须幂等。
 ```
+
+队列认领——`ForUpdateSkipLocked`：已经被别的事务锁住的行直接跳过，不等待，多个 worker 并发执行同一条
+`LIMIT 1` 的查询各拿到不同的行（PostgreSQL 8.1+ / MySQL 8.0+ / MariaDB 10.6+；SQLite 没有行锁，返回 error）：
+
+```go
+fusion.Tx(ctx, db, func(ctx context.Context) error {
+    jobs, err := fusion.From(Jobs, db).
+        Where(Jobs.Proto.OwnerID.IsNull()).
+        OrderBy(Jobs.Proto.ID.Asc()).Limit(1).
+        ForUpdateSkipLocked().All(ctx)          // SELECT … LIMIT $1 FOR UPDATE SKIP LOCKED
+    if err != nil || len(jobs) == 0 {
+        return err                              // 队列空
+    }
+    err = fusion.Update(Jobs, db, &Job{}).
+        Where(Jobs.Proto.ID.Eq(jobs[0].ID.Get())).
+        SetExpr(Jobs.Proto.OwnerID, expr.Literal(workerID)).
+        Exec(ctx)
+    return err
+})
+```
+
+PostgreSQL 还能一条语句完成（子查询里先锁住再更新，见「子查询」）。
 
 ## Engine（多库）
 
@@ -415,8 +553,12 @@ fusion.From(Emps, db).Select(
 | 自定义 `Valuer` 返回 error | 写入失败（以前批量路径会吞掉后写成 NULL） |
 | `In(空列表)` | `IN ()` 不再是语法错误：`IN` 恒假、`NOT IN` 恒真 |
 | `Iterate` 与 `Preload` 同时使用 | 报错（以前静默忽略，关联停在“未加载”） |
-| SQLite 上 `ForUpdate()` | 报错说明（以前发给 SQLite 拿回一句语法错误） |
+| SQLite 上 `ForUpdate()` / `ForUpdateSkipLocked()` | 报错说明（以前发给 SQLite 拿回一句语法错误） |
 | 用手工 `new` 出来的实例上的字段构造表达式 | panic 并指向 `Users.Proto.Xxx`（以前生成 `"" = $1`） |
+| MySQL 上 `ExecReturning`（Update / Delete） | 报错且不发语句；单行用 `ReturnAll()`，多行先查出来再更新 |
+| MySQL 上 `Update(...).ReturnAll()` 但 target 主键是零值 | 报错且不发语句（回读靠主键；以前会先更新、再回读不到） |
+| `RawExpr` / `RawPredicate` 的占位符与实参个数不一致、实参是空表达式 | 构造时 panic（以前生成占位符错位的 SQL 交给数据库报错） |
+| `Func` / `Cast` 的名字含标识符以外的字符、`Coalesce` 少于两个参数、`Case` 没有 `When` | 构造时 panic |
 
 MySQL 按默认的“实际变化行数”报告受影响行数：`UPDATE` 写入了相同的值时 `RowsAffected` 为 0，
 `ExpectAffected(1)` 会判为不符。需要按“匹配到的行数”计数时在 DSN 里加 `clientFoundRows=true`。
@@ -430,7 +572,7 @@ MySQL 按默认的“实际变化行数”报告受影响行数：`UPDATE` 写�
 fusion.AddSensitiveColumn("ssn", "credit_card")            // 追加
 fusion.SetSensitiveColumns([]string{"password", "token"})   // 覆盖
 fusion.SetRedactionEnabled(false)                           // 关闭（默认开）
-// 覆盖 WHERE / SET / ON 里的 col = ?、col IN (...)、col BETWEEN ... AND ...、col [NOT] LIKE ?，
+// 覆盖 WHERE / SET / ON 里的 col = ?、col IN (...)、col BETWEEN ... AND ...、col [NOT] LIKE / ILIKE ?，
 // 以及 INSERT ... VALUES (...) 的列位置映射（多行 VALUES 按列循环）。带引号的标识符（fusion 生成的 SQL）同样识别。
 ```
 
@@ -478,15 +620,17 @@ TEST_MYSQL_DSN="root:fusion@tcp(localhost:3306)/fusion_test?parseTime=true&multi
 - 端口发布到回环地址的**临时端口**（`docker -p 127.0.0.1::5432`），由 Docker 挑空闲端口，
   不抢 5432/3306，也不会和本机已在运行的容器/服务冲突；实际端口通过 `docker port` 读取。
 - 优先用本机已有的镜像（`TEST_PG_IMAGE` / `TEST_MYSQL_IMAGE` 可指定），都没有才拉取默认镜像。
-- 数据目录挂 tmpfs、带内存/CPU 上限；每个测试进程启动一次，`TestMain` 退出（含 Ctrl-C）时删除。
+- 数据目录挂 tmpfs（挂载点跟随镜像声明的卷，PostgreSQL 17 与 18 的路径不同）、带内存/CPU 上限；
+  每个测试进程启动一次，`TestMain` 退出（含 Ctrl-C）时删除。
 - 没有 Docker 也没设 DSN：相关用例 `t.Skip`，默认套件照常通过。
+- Docker 在、容器却起不来（镜像拉不下来、挂载点不对……）：用例直接失败并说明原因，不会悄悄跳过。
 - 进程被强杀留下孤儿容器时：`docker rm -f $(docker ps -aq --filter label=fusion-itest=1)`。
   调试时设 `FUSION_ITEST_KEEP=1` 可保留现场。
 
 ## 设计文档
 
-详见 [docs/DESIGN.md](docs/DESIGN.md)：9 项核心设计决策的完整推理，以及「十、加固决策」里本轮回归修复
-确定下来的行为。变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+详见 [docs/DESIGN.md](docs/DESIGN.md)：9 项核心设计决策的完整推理、「十、加固决策」里回归修复确定下来的行为，
+以及「十一、标量表达式」里 CASE / 函数 / 原始片段 / RETURNING / SKIP LOCKED 的取舍。变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 代码生成 CLI（`fusion/cmd/fusion-gen`）为**远期可选项**：反向迁移的运行时路线
 > （`LoadSchema` + `Bind` + `AutoRegisterRelations`）已覆盖核心能力，CLI 仅在需要

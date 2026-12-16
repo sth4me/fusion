@@ -5,6 +5,87 @@ fusion 自研自用、多个下游项目依赖，因此**行为变化单独列�
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-16
+
+这一版补齐“值的表达式”，把下游项目里最后一批只能写 raw SQL 的语句收敛进来：条件聚合、按时区分桶、
+JOIN 导出里的 `COALESCE` / `CASE`、`SET x = CASE …`、带条件的原子扣减、`UPDATE / DELETE … RETURNING`、
+`FOR UPDATE SKIP LOCKED`。全部是新增能力；行为变化只有下面几条“以前必然出错 / 必然漏脱敏”的路径。
+设计取舍见 `docs/DESIGN.md`「十一、标量表达式」，用法见 README「标量表达式」。
+
+### ⚠️ 行为变化（升级前请过一遍）
+
+- **`expr.RawExpr` 的占位符处理变了**：
+  - 字符串字面量、带引号的标识符、注释里的 `?` 不再被当成占位符（以前逐个替换第一个 `?`，
+    `'a?b' || ?` 这样的片段会被改坏）；
+  - 片段里写了 `$1` / `$2` 时按 PostgreSQL 的位置风格处理：同一个 `$1` 可以出现多次
+    （以前第二次出现会错配给下一个实参），`?` 不再当占位符（jsonb 的 `?` 运算符可以直接写）；
+  - 占位符与实参个数对不上 → 构造时 panic（以前生成占位符错位的 SQL，等到数据库报错）。不传实参时片段原样输出（与以前一致）。
+  *排查*：对 `RawExpr` 生成的 SQL 文本做精确断言的测试。
+- **原始片段的实参是表达式时原地渲染**：`expr.RawExpr` / `expr.RawPredicate` 的实参如果是 `expr.Scalar`
+  （`RawPredicate` 里也可以是 `expr.Expr`），在占位符处渲染成 SQL，而不是绑定成参数。以前把表达式当实参传进去，
+  驱动会报“不支持的参数类型”，没有既有的合法用法受影响。
+- **带别名的表达式投影在 GROUP BY / ORDER BY 里按别名引用**：`Select(day).GroupBy(day).OrderBy(day.Asc())`
+  生成 `GROUP BY day ORDER BY day ASC`，不再把表达式重复渲染一遍。只影响 `Scalar` / `SumOf` 这类表达式投影
+  （本版新增），普通列和 `Count / Sum / Avg / Min / Max` 的渲染不变。
+- **日志脱敏识别 `ILIKE`**：`"password" ILIKE $1` 的参数以前明文进日志，现在替换为 `***`。
+- **实库测试环境**：一次性容器起不来时用例直接失败并说明原因（以前悄悄 `t.Skip`，整轮显示通过）；
+  容器的数据目录挂载点跟随镜像声明的卷，`postgres:18` 镜像可以用了（17 的挂载点下 18 的容器直接退出）。
+
+### 新增
+
+- **标量表达式**：`expr.Scalar` 是“值”的表达式——就是原来的 `expr.UpsertValue`，两个名字同一个类型。
+  - 构造：`expr.Func(name, args...)`、`expr.FuncDistinct`、`expr.Coalesce`、`expr.Cast`、
+    `expr.Case().When(cond, then).Else(v)`（搜索 CASE）、`expr.CaseOf(v).WhenValue(x, then)`（简单 CASE），
+    以及既有的 `OwnCol / Literal / Add / Sub / Mul / Excluded`；
+  - 比较：`expr.Eq / Ne / Lt / Lte / Gt / Gte / IsNull / IsNotNull` 比较两个标量，结果是布尔表达式，
+    可以和列的条件任意 `And / Or / Not`（“发了 n 张之后不超额”：`expr.Lte(expr.Add(OwnCol(Issued), Literal(n)), OwnCol(Quota))`）；
+  - 原始片段：`expr.RawPredicate(sql, args...)` 是一段原始谓词；`expr.RawExpr` 现在可以用在任何值的位置。
+    两者都只把“没有通用写法的运算”留成原文，实参是列 / 表达式时原地渲染——
+    `expr.RawExpr("(? AT TIME ZONE ?)::date", expr.OwnCol(Apts.Proto.StartAt), tz)` → `("apts"."start_at" AT TIME ZONE $1)::date`；
+  - 能出现的位置：SELECT 投影、GROUP BY / ORDER BY、聚合的参数、`SetExpr` / Upsert 的 SET 右值、WHERE / HAVING / ON。
+- **表达式投影与聚合**：`col.Scalar(v)` / `fusion.Scalar(v)`（须 `.As("别名")`，`AllInto` 按别名对字段）、
+  `CountDistinct(col)`、`CountOf` / `SumOf` / `AvgOf` / `MinOf` / `MaxOf`（参数是任意表达式）。
+  条件聚合的跨方言写法：`SumOf(expr.Case().When(cond, expr.Literal(1)).Else(expr.Literal(0)))`。
+  **PostgreSQL 上**，函数的实参或 CASE 的结果全是裸参数时，按 Go 值的类型补 `CAST(… AS integer)`：
+  `SUM(CASE WHEN "status" = $1 THEN CAST($2 AS integer) ELSE CAST($3 AS integer) END)`——PostgreSQL 推断不出
+  这类参数的类型，否则报 `function sum(text) does not exist`。只对整型 / 浮点 / 布尔参数生效，
+  MySQL / SQLite 的 SQL 不变（方言实现可选的 `dialect.ParamTyper`，`Dialect` 接口不变）。
+- **`Col.ILike` / `Col.NotILike`**：不区分大小写的模糊匹配。PostgreSQL 渲染 `ILIKE`；MySQL / SQLite 的 `LIKE`
+  本身不区分大小写，渲染成 `LIKE`。
+- **`Update` 的 `RETURNING`**：
+  - `Updater.ReturnAll()`：更新后把整行回填进 target（`SetExpr` 算出来的新值、触发器维护的字段）。PostgreSQL / SQLite
+    是一条 `UPDATE … RETURNING`；MySQL 没有 RETURNING，更新后按主键回读，所以 target 上要带主键——主键是零值时
+    在发出 UPDATE **之前**报错。更新了多行时返回 error（要拿到所有行用 `ExecReturning`）。回填不改变 set 标志。
+  - `Updater.ExecReturning(ctx) ([]T, error)`：返回所有被更新的行。
+- **`Deleter.ExecReturning(ctx) ([]T, error)`**：返回被删的行；软删除模型返回打上删除标记之后的行
+  （语句是 `UPDATE … RETURNING`）。MySQL 返回 error、不发语句。
+- **`Query.ForUpdateSkipLocked()`**：`SELECT … FOR UPDATE SKIP LOCKED`，已经被别的事务锁住的行直接跳过。
+  PostgreSQL 8.1+ / MySQL 8.0+ / MariaDB 10.6+；SQLite 返回 error。
+- **`fusion.InSubquery(column, sub)` / `fusion.NotInSubquery`**：`IN (子查询)`。PostgreSQL 上配合
+  `ForUpdateSkipLocked` 可以一条语句认领队列任务：
+  `UPDATE … WHERE id IN (SELECT … LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING …`。
+
+### 修复
+
+- `expr.RawExpr` 会改坏字符串字面量里的 `?`；`$N` 重复出现时参数错位；占位符个数对不上要到执行时才由数据库报错。
+- 日志脱敏不识别 `ILIKE`，`Col.ILike` 的参数明文进日志。
+- 实库测试的一次性容器在 `postgres:18` 镜像上起不来（18 的数据目录挂载点变了），而容器起不来时用例被悄悄跳过。
+
+### 测试与工程
+
+- 不依赖数据库的回归：`expr`（标量构造、CASE、比较、原始片段的占位符规则与原地渲染、方言感知的 ILIKE、
+  PostgreSQL 的裸参数补类型）、`col`（表达式投影 / 聚合 / 窗口、按别名参与 GROUP BY）、`builder`（标量投影的
+  参数编号、UPDATE / DELETE 的 RETURNING、锁子句）、`query`（ReturnAll / ExecReturning 发出的语句与 MySQL 的拒绝路径、
+  SKIP LOCKED）、`logging`（ILIKE 脱敏）。
+- SQLite 端到端回归 `TestSX_*`：条件聚合与 HAVING、窗口、按天分桶、JOIN 导出、CASE 条件赋值 + `ReturnAll`、
+  多行 `ExecReturning`、配额扣减、Upsert 里的 CASE、硬删除 / 软删除的 `ExecReturning`、ILike / RawPredicate、
+  SQLite 对 SKIP LOCKED 的拒绝。
+- 实库回归：两库共用的 `TestReal*_Common/ScalarExpressions`，PostgreSQL 专属的 `TestRealPG_ScalarTimezone`
+  （按门店时区分桶、`$N` 重复出现）与 `TestRealPG_ClaimJobSkipLocked`（两个连接并发认领各拿到不同的行、
+  一条语句认领）。本机在 PostgreSQL 17.6 / 18、MySQL 8.0.44 上全部通过。
+- 文档：README（「标量表达式」章节、`Update` / `Delete` 的 RETURNING、SKIP LOCKED、护栏表）、
+  `docs/DESIGN.md`「十一、标量表达式」、`docs/PROJECT_ARCHITECTURE.md` §14.10。
+
 ## [0.1.0] - 2026-12-08
 
 首个打 tag 的版本。这一版同时是一次系统性回归：修复一批“静默出错”的缺陷并补上护栏。原则是——只有
@@ -140,5 +221,6 @@ fusion 自研自用、多个下游项目依赖，因此**行为变化单独列�
   并在推送 `v*` tag 时同样运行（保证每个版本对应的提交都经过了完整测试，含 `-race`）。
 - `go mod tidy`：`github.com/google/uuid` 由间接依赖改为直接依赖（测试代码使用），依赖版本没有变化。
 
-[Unreleased]: https://github.com/sth4me/fusion/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/sth4me/fusion/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/sth4me/fusion/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/sth4me/fusion/releases/tag/v0.1.0

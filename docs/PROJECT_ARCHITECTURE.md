@@ -705,6 +705,45 @@ po.ID.IsSet()             // 是否被 Set 过
 fusion.AddSensitiveColumn("password", "api_key")  // 日志中这些列的值替换为 ***
 ```
 
+### 14.10 标量表达式 / RETURNING / SKIP LOCKED（fusion 0.1.1）
+
+报表聚合、状态流转、队列认领这些以前只能写 raw SQL 的语句现在都有类型化写法（详见 fusion README「标量表达式」）：
+
+```go
+o := model.Orders.Proto
+
+// 条件聚合：SUM(CASE WHEN status = ? THEN total ELSE ? END)，跨方言
+paid := fusion.SumOf(expr.Case().When(o.Status.Eq("paid"), expr.OwnCol(o.Total)).Else(expr.Literal(0)))
+var stats []StoreStat // 投影结构体：Store string `db:"store"`; Paid int64 `db:"paid"`
+fusion.From(model.Orders, db).
+    Select(o.StoreID.As("store"), paid.As("paid")).
+    GroupBy(o.StoreID.GroupBy()).
+    Having(expr.Gt(expr.Func("SUM", expr.OwnCol(o.Total)), expr.Literal(1000))).
+    AllInto(ctx, &stats)
+
+// 按门店时区切天（PostgreSQL）：只把 AT TIME ZONE 留成原文，列引用与时区参数仍然由 fusion 渲染
+day := fusion.Scalar(expr.RawExpr("(? AT TIME ZONE ?)::date", expr.OwnCol(o.CreatedAt), tz)).As("day")
+fusion.From(model.Orders, db).Select(day, fusion.Count[OrderPO]().As("n")).
+    GroupBy(day).OrderBy(day.Asc()).AllInto(ctx, &rows)
+
+// CASE 条件赋值 + 拿回更新后的整行（PG：UPDATE … RETURNING）
+po := &OrderPO{}
+po.ID.Set(id)
+fusion.Update(model.Orders, db, po).
+    SetExpr(o.Status, expr.Case().When(o.Status.Eq("confirmed"), expr.Literal("paid")).Else(expr.OwnCol(o.Status))).
+    ReturnAll().ExpectAffected(1).Exec(ctx)
+
+// 队列认领：被别的事务锁住的行直接跳过（PostgreSQL 一条语句；MySQL 先 SELECT … FOR UPDATE SKIP LOCKED 再 UPDATE）
+free := fusion.From(model.Jobs, db).Select(model.Jobs.Proto.ID.As("id")).
+    Where(model.Jobs.Proto.OwnerID.IsNull()).OrderBy(model.Jobs.Proto.ID.Asc()).Limit(1).ForUpdateSkipLocked()
+claimed, err := fusion.Update(model.Jobs, db, &JobPO{}).
+    Where(fusion.InSubquery("jobs.id", free)).
+    SetExpr(model.Jobs.Proto.OwnerID, expr.Literal(workerID)).
+    ExecReturning(ctx)
+```
+
+MySQL 没有 `RETURNING`：`ReturnAll()` 更新后按主键回读（target 要带主键），`ExecReturning` 直接返回 error、不发语句。
+
 ---
 
 ## 十五、技术栈版本基线

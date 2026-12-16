@@ -803,3 +803,93 @@ fusion.ManyToMany(
     放在 mixin 里），框架按字段路径（`FieldMeta.IndexPath`）定位。以指针形式嵌入（`*Base`）不支持，注册时 panic。
 14. **opt-in 项**（默认行为不变）：可空性比对 `BindModelWith(…, BindOptions{Nullable: true})`；
     流式读取 `Iterate`；查询副本 `Clone`。
+
+---
+
+## 十一、标量表达式（0.1.1）
+
+下游项目把能收敛的 SQL 都收敛到 fusion 之后，剩下写不出来的集中在几类：条件聚合（`SUM(CASE WHEN …)`）、
+按时区分桶（`start_at AT TIME ZONE ?`）、JOIN 导出里的 `COALESCE` / `CASE`、`SET x = CASE …`、带条件的原子扣减、
+`UPDATE / DELETE … RETURNING`、`FOR UPDATE SKIP LOCKED`。这一轮把表达式的另一半补齐——**值**的表达式。
+
+### 决策 10：Scalar 与 Expr 分工，Scalar 复用 UpsertValue
+
+**结论**：`expr.Scalar` 是“值”的表达式（类型别名，就是原来的 `UpsertValue`），`expr.Expr` 是“布尔”的表达式。
+Scalar 能出现在任何值的位置：投影、GROUP BY / ORDER BY、聚合参数、SET 右值、比较的两端；
+`expr.Eq / Ne / Lt / Lte / Gt / Gte / IsNull / IsNotNull` 比较两个 Scalar，得到 Expr。
+
+**推理**：
+- `UpsertValue` 从一开始就是“SET 右值的表达式”，接口（`RenderUpsert`）与渲染方式（参数经 Renderer 收集、
+  列引用走 `QuoteCol`）和“值的位置”完全一致，只是最初只用在 UPSERT 的 SET 里。换一个正式名字、保留旧名，
+  不新增第二套机制。
+- 不做链式的运算 API（`.Plus(x).Cast(t)`）：Go 没有运算符重载，函数式的 `expr.Add(a, b)`、`expr.Func("…")`
+  与既有的 `expr.Add / Sub / Mul` 一致，也更接近 SQL 的形状。
+- `CASE` 用构建器（`Case().When(cond, then).Else(v)` / `CaseOf(operand).WhenValue(v, then)`），因为分支数量不定；
+  构建器是值语义的，追加分支返回新值。两种 CASE 不能混用、一个 `When` 都没有就结束 → 构造期 panic。
+- 函数名、CAST 的类型名只接受标识符字符；拼 SQL 进名字里在构造期就拦下。
+
+### 决策 11：列引用只在渲染时解析——标量表达式因此与别名无关
+
+**结论**：`expr.OwnCol(col)` 存的是稳定的 `表名.列名`，渲染时才由 builder 的 renderer 换成别名、加引号。
+同一个表达式值可以用在任意别名映射下（`From(O).As("o").Join(…, "c", …)`），不需要知道查询起了什么别名。
+
+**推理**：这是决策 1 / 3 的延续——表达式值不可变、与具体查询解耦。实库回归里同一段 JOIN 导出表达式在
+“不起别名（表名限定）”和“起别名 o / c”两种映射下结果一致。
+
+### 决策 12：原始片段只留“运算”，操作数仍然类型化
+
+**结论**：`expr.RawExpr(sql, args...)`（值）/ `expr.RawPredicate(sql, args...)`（布尔）是一小段原文。
+**实参是表达式时在占位符处原地渲染**（不绑定成参数），普通值仍然绑定成参数：
+
+    expr.RawExpr("(? AT TIME ZONE ?)::date", expr.OwnCol(Apts.Proto.StartAt), tz)
+      → ("apts"."start_at" AT TIME ZONE $1)::date
+
+占位符规则：`?` 按顺序；写了 `$N` 就按 PostgreSQL 的位置风格（同一个 `$1` 可重复，`?` 不再当占位符——jsonb 的
+`?` 运算符可以直接写）；跳过字符串字面量、带引号的标识符、注释；个数对不上、实参是空表达式 → 构造期 panic。
+
+**推理**：`AT TIME ZONE`、`::`、`->>`、`make_interval(mins => 5)` 这类运算没有跨库的通用写法，为每一种都加一个
+类型化构造函数不划算。而整条语句退回 raw SQL 的代价太大——表、别名、JOIN、事务、日志都脱离了 fusion。
+“只留运算符本身是原文”把原文压到最小，列引用仍然经过 renderer（别名、引号由 fusion 负责）。
+
+0.1.0 的 `RawExpr` 是逐个替换第一个 `?`：会把字符串字面量里的 `?` 也换掉，`$N` 重复出现时参数错位，个数对不上
+要等到执行时才由数据库报错。这一版统一走 `RewritePlaceholders`（CTE 体用的是同一段代码）。
+
+### 决策 13：PostgreSQL 的裸参数补类型；带别名的表达式按别名参与 GROUP BY / ORDER BY
+
+两条都是实库回归里踩出来的 PostgreSQL 行为：
+
+1. `SUM(CASE WHEN status = $1 THEN $2 ELSE $3 END)` 报 `function sum(text) does not exist`：PostgreSQL 推断不出
+   “周围没有已知类型”的参数的类型，把整个表达式当成 text（写成 `THEN amount ELSE $2` 就没事）。
+   **结论**：函数的实参 / CASE 的结果**全是裸参数**时，按 Go 值的类型逐个补 `CAST(… AS integer)`
+   （方言实现可选的 `dialect.ParamTyper`，目前只有 PostgreSQL 实现；MySQL / SQLite 的驱动自带参数类型，SQL 不变）。
+   不把 `Literal(1)` 内联成 SQL 字面量：内联会让语句文本随参数值变化，破坏驱动的预编译语句缓存。
+2. `SELECT (start_at AT TIME ZONE $1)::date … GROUP BY (start_at AT TIME ZONE $2)::date` 报 42803：PostgreSQL 按
+   **语法**判断 SELECT 里的表达式有没有出现在 GROUP BY 里，同一个表达式渲染两次参数编号不同，就不算同一个。
+   **结论**：带别名的表达式项在 GROUP BY / ORDER BY 里按别名引用（`GROUP BY day`），三种数据库都支持；
+   没起别名时照旧渲染表达式本身（不带参数的表达式不受影响）。只对标量表达式项这么做，普通列 / 聚合的渲染不变。
+
+### 决策 14：RETURNING 能用就用，不能用就明确拒绝
+
+**结论**：`Updater.ReturnAll()`、`Updater.ExecReturning`、`Deleter.ExecReturning` 在三种数据库上是同一套 API：
+
+| | PostgreSQL / SQLite | MySQL |
+|---|---|---|
+| `Update(...).ReturnAll()` | `UPDATE … RETURNING` 全列，一条语句 | 更新后按主键回读；target 必须带主键，是零值时**在发出 UPDATE 之前**报错 |
+| `Update(...).ExecReturning` | 返回所有被更新的行 | 返回 error，不发语句 |
+| `Delete(...).ExecReturning` | 返回所有被删的行（软删除是 `UPDATE … RETURNING`） | 返回 error，不发语句 |
+
+**推理**：MySQL 没有办法用一条语句拿回多行，与其静默退化成多次查询（并发下读到的未必还是自己写的那一行），
+不如让调用方明确选择。`ReturnAll` 只回填 target 这一行，更新了多行时返回 error（要所有行用 `ExecReturning`）——
+否则调用方以为拿到的是“被更新的那一行”，实际是不确定的一行。
+
+### 决策 15：FOR UPDATE SKIP LOCKED
+
+**结论**：`Query.ForUpdateSkipLocked()` 渲染 `FOR UPDATE SKIP LOCKED`（LIMIT 之后）。PostgreSQL 8.1+ /
+MySQL 8.0+ / MariaDB 10.6+；SQLite 没有行锁，沿用既有的校验返回 error。
+PostgreSQL 上配合 `InSubquery` 可以一条语句认领队列任务：
+`UPDATE … WHERE id IN (SELECT … LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING …`；MySQL 不允许在 UPDATE 的子查询里
+引用被更新的表（错误 1093），用“先 `SELECT … FOR UPDATE SKIP LOCKED` 再 UPDATE”。
+
+**推理**：队列认领是下游项目剩余 raw SQL 里“原子子查询”一类的全部；`SKIP LOCKED` 让并发的 worker 各拿到不同的行
+而互不等待，这是应用层加锁 / 乐观重试都做不到的。版本要求写进文档而不做运行时探测——方言对象不知道服务器版本
+（MySQL 的 `SupportsReturning` 也是同样的处理）。
